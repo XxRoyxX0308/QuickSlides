@@ -1,0 +1,64 @@
+//! QuickSlides, a simple program to view and edit presentations.
+//!
+//! The file itself is the document: a change touches only the XML it is about, and everything
+//! QuickSlides does not know stays as it was.
+//!
+//! - `xml`, `package`: the parts of a file
+//! - `deck`: a presentation and its slides, with undo
+//! - `edit`, `typing`: changes to the things on a slide, and to text
+//! - `scene`: a slide with everything looked up, made of `shapes`, `colors`, `style`, `words`,
+//!   `table`, `chart` (with `numbers`) and `images` (with `metafile`)
+//! - `render`, `text`: drawing a scene on a `canvas`, which is a picture (`raster`) or a `pdf`
+//! - `blank`: new presentations
+//! - `open`: files of all kinds. `ppt` (with `ppt_shapes`) and `odp` (with `odp_shapes`,
+//!   `odp_paths` and `svm`) read those of other programs, and `convert` makes new ones of them
+//! - `export`, `job`: PDF and pictures, made in the background
+//! - `app`: the window, made of the slides at the left (`strip`), the slide itself (`stage`, with
+//!   `handles`), the panel at the right (`inspector`), and `show` for presenting
+//! - `document`: what is open right now, and everything the window can do with it
+//! - `pictures`: slides as pictures for the window, drawn in the background
+//! - `lang`, `theme`, `icon`, `store`: words, colors, the icon, and what is remembered
+
+pub mod app;
+pub mod blank;
+pub mod canvas;
+pub mod chart;
+pub mod colors;
+pub mod convert;
+pub mod deck;
+pub mod document;
+pub mod edit;
+pub mod export;
+pub mod handles;
+pub mod icon;
+pub mod images;
+pub mod inspector;
+pub mod job;
+pub mod lang;
+pub mod metafile;
+pub mod numbers;
+pub mod odp;
+pub mod odp_paths;
+pub mod odp_shapes;
+pub mod open;
+pub mod package;
+pub mod pdf;
+pub mod pictures;
+pub mod ppt;
+pub mod ppt_shapes;
+pub mod raster;
+pub mod render;
+pub mod scene;
+pub mod shapes;
+pub mod show;
+pub mod stage;
+pub mod store;
+pub mod strip;
+pub mod style;
+pub mod svm;
+pub mod table;
+pub mod text;
+pub mod theme;
+pub mod typing;
+pub mod words;
+pub mod xml;

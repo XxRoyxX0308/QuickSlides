@@ -1,0 +1,149 @@
+# QuickSlides
+
+A simple program for Windows to view, edit and present slides, written in Rust.
+It opens PowerPoint and OpenDocument files, and saves PowerPoint files.
+
+Everything happens on your own computer. There is no account, no upload and
+nothing to pay.
+
+The interface is in English and Traditional Chinese. Switch with the globe menu
+at the top.
+
+## Files
+
+| File | Open | Save |
+| --- | --- | --- |
+| PowerPoint (`.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`) | yes | yes |
+| PowerPoint 97 to 2003 (`.ppt`, `.pps`, `.pot`) | yes | as a new `.pptx` |
+| OpenDocument, from LibreOffice and others (`.odp`) | yes | as a new `.pptx` |
+| PDF, PNG, JPG | no | yes |
+
+A PowerPoint file only changes where you change it. Whatever QuickSlides does not
+know, such as animations and macros, stays in the file as it was. Files of the
+other kinds are never touched: their slides go into a new file.
+
+## What it can do
+
+- Write text right on the slide, in tables too, with any input method
+- Font, size, color, highlight, bullets, numbers, line spacing and more
+- Add text, shapes, lines, arrows, pictures and tables
+- Move, resize and turn things with the mouse, with snapping, or type the numbers
+- Change the form of shapes with their yellow handles, and crop pictures
+- Add, copy, hide and sort slides, and change their layout and background
+- Copy things from one slide or presentation to another
+- Put pictures on a slide by dropping or pasting them
+- Start with one of six designs
+- Write notes, and present on the whole screen
+- Export as PDF, in which text can be selected, or as pictures
+- Undo everything
+
+## Using it
+
+| To do this | Do this |
+| --- | --- |
+| Open a presentation | Drag it into the window, or `Ctrl+O` |
+| Change text | Click it twice, or click it once and just type |
+| Move, resize or turn something | Drag it, or its handles |
+| Keep the proportions of a shape, or move straight | Hold `Shift` while you drag |
+| Do not snap | Hold `Alt` while you drag |
+| Move a little, or a little more | Arrow keys, or `Shift` + arrow keys |
+| Select several things | `Shift` + click, or drag around them |
+| Change everything else | Use the panel on the right |
+| Go to the next cell of a table | `Tab` |
+| Bold, italic, underlined | `Ctrl+B`, `Ctrl+I`, `Ctrl+U` |
+| Copy what is selected, or the slide | `Ctrl+D` |
+| Group, ungroup | `Ctrl+G`, `Ctrl+Shift+G` |
+| Add a slide | `Ctrl+M` |
+| Sort slides | Drag them in the list on the left |
+| Go to another slide | `Page Up` / `Page Down` |
+| Zoom | `Ctrl` + mouse wheel |
+| Undo or redo | `Ctrl+Z` / `Ctrl+Y` |
+| Save, save as | `Ctrl+S`, `Ctrl+Shift+S` |
+| Export | `Ctrl+E` |
+| Present from the start, or from this slide | `F5`, `Shift+F5` |
+
+While presenting, click or press `Space` to go on and `Backspace` to go back. Type
+a number and press `Enter` to jump to that slide. `B` makes the screen black, and
+`Esc` ends it.
+
+## What it cannot do
+
+- Play animations, transitions, videos and sounds. They stay in the file.
+- Change the numbers of a chart, or a SmartArt drawing. Both are shown, and can be
+  moved and resized.
+- Show 3D, reflections and glow
+- Open files with a password, files from Keynote, or files that are older than
+  PowerPoint 97
+- Save as `.ppt` or `.odp`
+
+Good to know about files that become a new one:
+
+- Lettering that follows a curve becomes straight text.
+- Charts and formulas in `.odp` files become pictures.
+- Animations and transitions are lost.
+
+If a font is not on the computer, QuickSlides says so and shows a similar one.
+Lines may then break in other places.
+
+## Building
+
+Needs [Rust](https://rustup.rs) with the Visual Studio C++ build tools:
+
+    cargo run --release
+
+A file can be given as well: `quickslides.exe talk.pptx`. This also works for
+"Open with" in the Windows Explorer.
+
+## Tests
+
+    cargo test
+
+The tests make their own small presentations and drive the real window contents
+off screen. Set `QUICKSLIDES_SHOTS` to an existing folder to save screenshots, and
+`QUICKSLIDES_FILES` to keep the presentations.
+
+To look at slides without the window, or to turn many files into `.pptx` at once:
+
+    cargo run --release --example render -- <folder> <file>...
+    cargo run --release --example convert -- <folder> <file>...
+
+## Code
+
+The file itself is the document. A change touches only the XML it is about, and
+the slides are drawn from there. This is why nothing gets lost.
+
+| File | Job |
+| --- | --- |
+| `xml.rs`, `package.rs` | The parts of a file |
+| `deck.rs` | A presentation and its slides, with undo |
+| `edit.rs`, `typing.rs` | Changes to the things on a slide, and to text |
+| `scene.rs` | A slide with everything looked up, ready to be drawn |
+| `shapes.rs`, `colors.rs`, `style.rs`, `words.rs`, `table.rs`, `chart.rs`, `numbers.rs` | What a scene is made of |
+| `images.rs`, `metafile.rs` | Pictures, and old Windows drawings |
+| `render.rs`, `text.rs` | Drawing a scene and its text |
+| `canvas.rs`, `raster.rs`, `pdf.rs` | What to draw on: a picture or a PDF |
+| `blank.rs` | New presentations |
+| `open.rs` | Opening files of all kinds |
+| `ppt.rs`, `ppt_shapes.rs` | Reading PowerPoint 97 to 2003 |
+| `odp.rs`, `odp_shapes.rs`, `odp_paths.rs`, `svm.rs` | Reading OpenDocument, and the drawings in it |
+| `convert.rs` | Making a new file out of what these have read |
+| `export.rs`, `job.rs` | PDF and pictures, made in the background |
+| `document.rs` | What is open, and everything that can be done with it |
+| `app.rs` | The window |
+| `strip.rs`, `stage.rs`, `inspector.rs` | The list of slides, the slide, and the panel on the right |
+| `handles.rs` | Resizing, turning and snapping |
+| `pictures.rs` | Slides as pictures for the window |
+| `show.rs` | Presenting |
+| `lang.rs` | All interface text, in every language |
+| `theme.rs`, `icon.rs`, `store.rs` | Looks, and what is remembered |
+
+To add a language, add it to `Lang` in `lang.rs` and write one more `Text`. The
+compiler lists anything that is missing.
+
+## License
+
+[MIT](LICENSE)
+
+`assets/shapes.xml` describes the shapes that PowerPoint knows. It is a part of the
+standard ECMA-376, in the version that comes with
+[Apache POI](https://poi.apache.org), which is under the Apache 2.0 license.

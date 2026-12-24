@@ -1,0 +1,551 @@
+//! Changes presentations, saves them, opens them again, and looks at the pixels.
+//! Set QUICKSLIDES_FILES to a folder to keep the files, for a look with other programs.
+
+mod common;
+
+use common::{frame, new_deck, picture, reopen};
+use quickslides::blank::{self, DESIGNS};
+use quickslides::colors::Color;
+use quickslides::deck::{Deck, History};
+use quickslides::edit::{LineChange, Order, Target};
+use quickslides::render;
+use quickslides::scene::{Body, Frame};
+use quickslides::style::{Fill, Tip};
+use quickslides::text::Spot;
+use quickslides::typing::{self, LetterChange, List, ParagraphChange};
+use quickslides::words::{Align, Anchor, Fit};
+use quickslides::xml::{Element, build};
+
+fn keep(deck: &Deck, name: &str) {
+    if let Some(folder) = std::env::var_os("QUICKSLIDES_FILES") {
+        let path = std::path::Path::new(&folder).join(name).with_extension("pptx");
+        std::fs::write(path, deck.package.write().unwrap()).unwrap();
+    }
+}
+
+fn shape(id: u32) -> Target {
+    Target { shape: id, cell: None }
+}
+
+fn write(deck: &mut Deck, slide: usize, target: Target, text: &str) {
+    deck.change_text(slide, target, |body| typing::insert(body, Spot::default(), text)).unwrap();
+}
+
+fn text(deck: &Deck, slide: usize, id: u32) -> String {
+    deck.scene(slide).shape(id).unwrap().words.as_ref().unwrap().text()
+}
+
+/// The color of a pixel at a place in points.
+fn pixel(deck: &Deck, slide: usize, x: f64, y: f64) -> Color {
+    let pixels = render::picture(&deck.package, &deck.scene(slide), deck.size.0 as u32);
+    let p = pixels.pixel(x as u32, y as u32).unwrap().demultiply();
+    Color::rgb(p.red(), p.green(), p.blue())
+}
+
+fn about(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.01
+}
+
+const RED: Color = Color::rgb(200, 30, 30);
+
+#[test]
+fn slides_have_a_sensible_size() {
+    let mut deck = new_deck();
+    let main = deck.main().to_owned();
+    let size = build(r#"<p:sldSz cx="1" cy="999999999999999"/>"#);
+    *deck.package.xml_mut(&main).unwrap().child_mut("p:sldSz").unwrap() = size;
+    assert_eq!(reopen(&deck).size, (72.0, 4032.0));
+}
+
+#[test]
+fn new_presentations_have_all_layouts() {
+    for design in &DESIGNS {
+        let mut deck = blank::new(design);
+        assert_eq!((deck.len(), deck.size), (1, (960.0, 540.0)));
+        let layouts = deck.layouts(Some(0));
+        assert_eq!(layouts.len(), 6);
+        for (part, _) in &layouts {
+            let after = deck.len() - 1;
+            deck.add_slide(Some(after), part);
+        }
+        let deck = reopen(&deck);
+        assert_eq!(deck.len(), 7);
+        // Empty placeholders are there, but they are not drawn.
+        let scene = deck.scene(0);
+        assert!(scene.shapes.iter().all(|s| s.is_empty_placeholder()), "{}", design.name);
+        assert_eq!(scene.shapes[0].placeholder.as_deref(), Some("ctrTitle"));
+        let words = scene.shapes[0].words.as_ref().unwrap();
+        assert_eq!(words.paragraphs[0].end.size, 60.0);
+        let paper = Color::from_hex(if design.is_dark { design.dark } else { design.light }).unwrap();
+        assert_eq!(pixel(&deck, 2, 480.0, 270.0), paper, "{}", design.name);
+        keep(&deck, &format!("design-{}", design.name));
+    }
+}
+
+#[test]
+fn slides_can_be_added_copied_moved_and_removed() {
+    let mut deck = new_deck();
+    let layout = deck.next_layout(Some(0)).unwrap();
+    for name in ["one", "two", "three"] {
+        let index = deck.add_slide(Some(deck.len() - 1), &layout);
+        let title = deck.scene(index).shapes[0].id;
+        write(&mut deck, index, shape(title), name);
+    }
+    let titles = |deck: &Deck| -> Vec<String> {
+        (0..deck.len()).map(|i| deck.scene(i).shapes[0].words.as_ref().unwrap().text()).collect()
+    };
+    assert_eq!(titles(&deck), ["", "one", "two", "three"]);
+    deck.move_slide(3, 1);
+    assert_eq!(titles(&deck), ["", "three", "one", "two"]);
+    deck.move_slide(1, 3);
+    let copy = deck.duplicate_slide(1);
+    assert_eq!(copy, 2);
+    let title = deck.scene(copy).shapes[0].id;
+    write(&mut deck, copy, shape(title), "not ");
+    deck.remove_slide(0);
+    let deck = reopen(&deck);
+    assert_eq!(titles(&deck), ["one", "not one", "two", "three"]);
+    let slides = deck.package.names().filter(|n| n.starts_with("ppt/slides/slide")).count();
+    assert_eq!(slides, 4, "removed slides are not in the file any more");
+    keep(&deck, "slides");
+}
+
+#[test]
+fn sections_list_every_slide_once() {
+    let mut deck = new_deck();
+    let layout = deck.next_layout(Some(0)).unwrap();
+    (0..3).for_each(|i| _ = deck.add_slide(Some(i), &layout));
+    let ids: Vec<u32> = (0..4).map(|i| deck.id(i)).collect();
+    let section = |name: &str, ids: &[u32]| {
+        let ids: String = ids.iter().map(|id| format!(r#"<p14:sldId id="{id}"/>"#)).collect();
+        format!(r#"<p14:section name="{name}" id="{{00000000-0000-0000-0000-000000000000}}"><p14:sldIdLst>{ids}</p14:sldIdLst></p14:section>"#)
+    };
+    let list = format!(
+        r#"<p:extLst><p:ext uri="{{521415D9-36F7-43E2-AB2F-B90AF26B5E84}}"><p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">{}{}</p14:sectionLst></p:ext></p:extLst>"#,
+        section("A", &ids[..2]),
+        section("B", &ids[2..])
+    );
+    let main = deck.main().to_owned();
+    deck.package.xml_mut(&main).unwrap().push(build(&list));
+    let sections = |deck: &Deck| -> Vec<Vec<u32>> {
+        let list = deck.package.xml(deck.main()).unwrap().find("sectionLst").unwrap().clone();
+        let ids = |s: &Element| {
+            s.find("sldIdLst").unwrap().elements().map(|e| e.number("id").unwrap() as u32).collect()
+        };
+        list.elements().map(ids).collect()
+    };
+    let new = deck.duplicate_slide(1);
+    let new = deck.id(new);
+    assert_eq!(sections(&deck), [vec![ids[0], ids[1], new], vec![ids[2], ids[3]]]);
+    deck.move_slide(4, 0);
+    assert_eq!(sections(&deck), [vec![ids[3], ids[0], ids[1], new], vec![ids[2]]]);
+    deck.remove_slide(4);
+    assert_eq!(sections(&deck), [vec![ids[3], ids[0], ids[1], new], vec![]]);
+    keep(&deck, "sections");
+}
+
+#[test]
+fn shapes_are_drawn_where_they_are_put() {
+    let mut deck = new_deck();
+    let id = deck.add_shape(0, "ellipse", frame(100.0, 100.0, 200.0, 100.0));
+    deck.set_fill(0, id, Some(RED));
+    deck.set_line(0, id, LineChange::Color(Some(Color::BLACK)));
+    deck.set_line(0, id, LineChange::Width(10.0));
+    deck.set_line(0, id, LineChange::Dash("dash"));
+    let deck = &mut reopen(&deck);
+    assert_eq!(pixel(deck, 0, 200.0, 150.0), RED);
+    assert_eq!(pixel(deck, 0, 105.0, 105.0), Color::WHITE);
+    let line = deck.scene(0).shape(id).unwrap().line.clone().unwrap();
+    assert_eq!((line.width, line.dash.len()), (10.0, 2));
+
+    let turned = Frame { turn: 90.0, ..frame(400.0, 100.0, 200.0, 100.0) };
+    deck.set_frame(0, id, turned);
+    assert_eq!(deck.scene(0).place(id), Some(turned));
+    assert_eq!(pixel(deck, 0, 500.0, 70.0), RED, "it is upright now");
+    deck.set_fill(0, id, None);
+    assert_eq!(deck.scene(0).shape(id).unwrap().fill, Fill::None);
+    keep(deck, "shapes");
+}
+
+#[test]
+fn shapes_change_their_order() {
+    let mut deck = new_deck();
+    let ids: Vec<u32> =
+        (0..3).map(|_| deck.add_shape(0, "rect", frame(10.0, 10.0, 50.0, 50.0))).collect();
+    let order = |deck: &Deck| -> Vec<usize> {
+        let scene = deck.scene(0);
+        scene.shapes.iter().filter_map(|s| ids.iter().position(|id| *id == s.id)).collect()
+    };
+    deck.set_order(0, ids[0], Order::Front);
+    assert_eq!(order(&deck), [1, 2, 0]);
+    deck.set_order(0, ids[0], Order::Backward);
+    assert_eq!(order(&deck), [1, 0, 2]);
+    deck.set_order(0, ids[1], Order::Forward);
+    assert_eq!(order(&deck), [0, 1, 2]);
+    deck.set_order(0, ids[2], Order::Back);
+    assert_eq!(order(&deck), [2, 0, 1]);
+    assert_eq!(deck.scene(0).shapes[0].id, ids[2], "behind the placeholders, too");
+    deck.remove_shapes(0, &ids[..2]);
+    assert_eq!(order(&deck), [2]);
+}
+
+#[test]
+fn text_boxes_grow_with_their_text() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(100.0, 100.0, 200.0, 30.0), 20.0);
+    write(&mut deck, 0, shape(id), "One line");
+    let one = deck.scene(0).place(id).unwrap();
+    write(&mut deck, 0, shape(id), "Many words that do not fit into a single line any more, so there are more. ");
+    let many = deck.scene(0).place(id).unwrap();
+    assert!(many.h > one.h * 3.0 && about(many.y, 100.0) && about(many.w, 200.0), "{one:?} {many:?}");
+    deck.set_anchor(0, shape(id), Anchor::Bottom);
+    let bottom = many.y + many.h;
+    deck.change_text(0, shape(id), |body| typing::remove(body, Spot::default(), Spot::new(0, 60)));
+    let less = deck.scene(0).place(id).unwrap();
+    assert!(less.h < many.h && about(less.y + less.h, bottom), "{less:?}");
+    keep(&deck, "text");
+}
+
+#[test]
+fn letters_shrink_to_fit_a_placeholder() {
+    let mut deck = new_deck();
+    let layout = deck.next_layout(Some(0)).unwrap();
+    let slide = deck.add_slide(Some(0), &layout);
+    let id = deck.scene(slide).shapes[1].id;
+    let fit = |deck: &Deck| deck.scene(slide).shape(id).unwrap().words.as_ref().unwrap().fit;
+    write(&mut deck, slide, shape(id), "Short");
+    assert_eq!(fit(&deck), Fit::Shrink { size: 1.0, spacing: 1.0 });
+    let long = "A point that needs a little more space than one line has to offer here\n".repeat(12);
+    write(&mut deck, slide, shape(id), &long);
+    let Fit::Shrink { size, .. } = fit(&deck) else { panic!("it does not shrink") };
+    assert!((0.4..0.9).contains(&size), "{size}");
+    keep(&deck, "shrink");
+    deck.change_text(slide, shape(id), |body| {
+        typing::remove(body, Spot::default(), Spot::new(12, 0));
+    });
+    assert_eq!(fit(&deck), Fit::Shrink { size: 1.0, spacing: 1.0 });
+}
+
+#[test]
+fn text_can_be_formatted() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(50.0, 50.0, 500.0, 30.0), 20.0);
+    write(&mut deck, 0, shape(id), "Plain and bold\n\u{7E41}\u{9AD4}\u{4E2D}\u{6587}");
+    deck.change_text(0, shape(id), |body| {
+        let range = Some((Spot::new(0, 10), Spot::new(0, 14)));
+        typing::change_letters(body, range, &LetterChange::Bold(true));
+        typing::change_letters(body, None, &LetterChange::Color(RED));
+        typing::change_letters(body, None, &LetterChange::Font("Georgia".to_owned()));
+        typing::change_paragraphs(body, 1, 1, ParagraphChange::List(List::Numbers));
+        typing::change_paragraphs(body, 0, 0, ParagraphChange::Align(Align::Center));
+        typing::change_paragraphs(body, 0, 1, ParagraphChange::LineSpacing(1.5));
+    });
+    let deck = reopen(&deck);
+    let scene = deck.scene(0);
+    let words = scene.shape(id).unwrap().words.as_ref().unwrap();
+    let pieces: Vec<_> =
+        words.paragraphs[0].pieces.iter().map(|p| (p.text.as_str(), p.style.bold)).collect();
+    assert_eq!(pieces, [("Plain and ", false), ("bold", true)]);
+    assert_eq!(words.paragraphs[0].align, Align::Center);
+    assert!(words.paragraphs.iter().flat_map(|p| &p.pieces).all(|p| p.style.color == RED));
+    assert_eq!(words.paragraphs[1].left, 27.0);
+    keep(&deck, "format");
+}
+
+#[test]
+fn pictures_can_be_added_cropped_and_replaced() {
+    let mut deck = new_deck();
+    let id = deck.add_picture(0, &picture(200, 100), frame(100.0, 100.0, 200.0, 100.0));
+    let same = deck.add_picture(0, &picture(200, 100), frame(600.0, 300.0, 200.0, 100.0));
+    assert_eq!(deck.package.names().filter(|n| n.contains("media")).count(), 1);
+    let (left, right) = (pixel(&deck, 0, 120.0, 150.0), pixel(&deck, 0, 280.0, 150.0));
+    assert!(left.r > 200 && right.b > 200, "{left:?} {right:?}");
+    // Without its left half, only the other color is there.
+    deck.set_crop(0, id, [0.5, 0.0, 0.0, 0.0]);
+    assert!(pixel(&deck, 0, 120.0, 150.0).b > 200);
+    // A tall picture in a wide place loses its top and bottom.
+    deck.replace_picture(0, id, &picture(100, 200));
+    let Body::Picture(shown, _) = &deck.scene(0).shape(id).unwrap().body.clone() else { panic!() };
+    assert!(about(shown.crop[1], 0.375) && about(shown.crop[0], 0.0), "{:?}", shown.crop);
+    deck.set_description(0, id, "Two \"colors\"");
+    let deck = reopen(&deck);
+    assert_eq!(deck.description(0, id), "Two \"colors\"");
+    assert_eq!(deck.description(0, same), "");
+    assert_eq!(deck.package.names().filter(|n| n.contains("media")).count(), 2);
+    keep(&deck, "pictures");
+}
+
+#[test]
+fn groups_keep_everything_in_place() {
+    let mut deck = new_deck();
+    let a = deck.add_shape(0, "rect", frame(100.0, 100.0, 100.0, 50.0));
+    let b = deck.add_shape(0, "rect", Frame { turn: 30.0, ..frame(300.0, 200.0, 80.0, 40.0) });
+    let places = |deck: &Deck| [a, b].map(|id| deck.scene(0).place(id).unwrap());
+    let before = places(&deck);
+    let group = deck.group(0, &[a, b]).unwrap();
+    let same = |x: [Frame; 2], y: [Frame; 2]| {
+        x.iter().zip(&y).all(|(x, y)| {
+            about(x.x, y.x) && about(x.y, y.y) && about(x.w, y.w) && about(x.h, y.h) && about(x.turn, y.turn)
+        })
+    };
+    assert!(same(places(&deck), before), "{:?}", places(&deck));
+    // Move, enlarge and turn the group, and what is in it goes along.
+    let own = deck.scene(0).place(group).unwrap();
+    let changed = Frame { x: own.x + 50.0, w: own.w * 2.0, h: own.h * 2.0, turn: 90.0, ..own };
+    deck.set_frame(0, group, changed);
+    let inside = places(&deck);
+    assert!(about(inside[0].w, 200.0) && about(inside[0].turn, 90.0), "{inside:?}");
+    // Move only one of them, by its place on the slide.
+    let wanted = Frame { x: 400.0, y: 300.0, ..inside[1] };
+    deck.set_frame(0, b, wanted);
+    let moved = places(&deck);
+    assert!(same(moved, [inside[0], wanted]), "{moved:?}");
+    keep(&deck, "group");
+    assert_eq!(deck.ungroup(0, group), [a, b]);
+    assert!(same(places(&deck), moved), "{:?}", places(&deck));
+    assert!(deck.scene(0).shape(group).is_none());
+    // A group that has lost everything goes away.
+    let group = deck.group(0, &[a, b]).unwrap();
+    deck.remove_shapes(0, &[a, b]);
+    assert!(deck.scene(0).shape(group).is_none());
+}
+
+#[test]
+fn copies_take_their_pictures_along() {
+    let mut deck = new_deck();
+    let id = deck.add_picture(0, &picture(60, 60), frame(100.0, 100.0, 60.0, 60.0));
+    let line = deck.add_line(0, frame(10.0, 10.0, 50.0, 50.0), Tip::Triangle);
+    let clip = deck.copy(0, &[line, id]);
+    let new = deck.paste(0, &clip, 20.0);
+    assert_eq!(new.len(), 2);
+    assert_eq!(deck.scene(0).place(new[0]).unwrap(), frame(120.0, 120.0, 60.0, 60.0));
+    // Into another presentation.
+    let mut other = blank::new(&DESIGNS[1]);
+    let new = other.paste(0, &clip, 0.0);
+    let other = reopen(&other);
+    assert!(pixel(&other, 0, 110.0, 130.0).r > 200);
+    assert!(matches!(other.scene(0).shape(new[1]).unwrap().body, Body::Line));
+    keep(&other, "paste");
+}
+
+#[test]
+fn tables_change_their_size() {
+    let mut deck = new_deck();
+    let id = deck.add_table(0, 3, 2, frame(100.0, 100.0, 300.0, 60.0));
+    let cell = |row, column| Target { shape: id, cell: Some((row, column)) };
+    write(&mut deck, 0, cell(0, 0), "Name");
+    write(&mut deck, 0, cell(1, 2), "This text needs more than one line in its narrow cell");
+    let size = |deck: &Deck| {
+        let place = deck.scene(0).place(id).unwrap();
+        let scene = deck.scene(0);
+        let Body::Table(table) = &scene.shape(id).unwrap().body else { panic!("no table") };
+        (table.columns.len(), table.rows.len(), place)
+    };
+    let (_, _, place) = size(&deck);
+    assert!(place.h > 100.0, "the row has grown: {place:?}");
+    deck.insert_row(0, id, 1);
+    deck.insert_column(0, id, 3);
+    let (columns, rows, place) = size(&deck);
+    assert_eq!((columns, rows), (4, 3));
+    assert!(about(place.w, 400.0));
+    let words = |deck: &Deck, row: usize, column: usize| {
+        let scene = deck.scene(0);
+        let Body::Table(table) = &scene.shape(id).unwrap().body else { panic!("no table") };
+        table.rows[row].cells[column].words.text()
+    };
+    assert_eq!(words(&deck, 0, 0), "Name");
+    assert!(words(&deck, 1, 2).is_empty() && words(&deck, 2, 2).starts_with("This"));
+    deck.set_cell_fill(0, id, (1, 1), Some(RED));
+    keep(&deck, "table");
+    assert_eq!(pixel(&deck, 0, 250.0, 100.0 + 45.0), RED);
+    deck.set_frame(0, id, Frame { w: 800.0, ..place });
+    assert!(about(size(&deck).2.w, 800.0));
+    deck.remove_row(0, id, 1);
+    deck.remove_column(0, id, 0);
+    let (columns, rows, _) = size(&deck);
+    assert_eq!((columns, rows), (3, 2));
+    assert!(words(&deck, 1, 1).starts_with("This"));
+}
+
+#[test]
+fn merged_cells_survive_new_and_removed_rows() {
+    let mut deck = new_deck();
+    let id = deck.add_table(0, 3, 3, frame(100.0, 100.0, 300.0, 90.0));
+    let part = deck.part(0).to_owned();
+    // The first column is one high cell, and the last row one wide cell next to it.
+    deck.package.xml_mut(&part).unwrap().walk_mut(&mut |e| {
+        if e.name == "a:tbl" {
+            for (y, row) in e.elements_mut().filter(|e| e.name == "a:tr").enumerate() {
+                for (x, cell) in row.elements_mut().enumerate() {
+                    match (x, y) {
+                        (0, 0) => cell.set("rowSpan", 3),
+                        (0, _) => cell.set("vMerge", 1),
+                        (1, 2) => cell.set("gridSpan", 2),
+                        (2, 2) => cell.set("hMerge", 1),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+    let spans = |deck: &Deck| -> Vec<Vec<(usize, usize, bool)>> {
+        let scene = deck.scene(0);
+        let Body::Table(table) = &scene.shape(id).unwrap().body else { panic!("no table") };
+        let row = |r: &quickslides::table::Row| r.cells.iter().map(|c| (c.span.0, c.span.1, c.is_covered)).collect();
+        table.rows.iter().map(row).collect()
+    };
+    deck.insert_row(0, id, 1);
+    assert_eq!(spans(&deck)[0][0], (1, 4, false));
+    assert!(spans(&deck)[1][0].2);
+    deck.insert_column(0, id, 2);
+    assert_eq!(spans(&deck)[3][1..], [(3, 1, false), (1, 1, true), (1, 1, true)]);
+    keep(&deck, "merged");
+    deck.remove_row(0, id, 0);
+    assert_eq!(spans(&deck)[0][0], (1, 3, false));
+    deck.remove_column(0, id, 1);
+    assert_eq!(spans(&deck)[2][1], (2, 1, false));
+    deck.remove_row(0, id, 1);
+    deck.remove_row(0, id, 1);
+    assert_eq!(spans(&deck), [vec![(1, 1, false); 3]]);
+    deck.remove_row(0, id, 0);
+    assert_eq!(spans(&deck).len(), 1, "the last row stays");
+}
+
+#[test]
+fn notes_are_kept_with_their_slide() {
+    let mut deck = new_deck();
+    assert_eq!(deck.notes(0), "");
+    deck.set_notes(0, "Say hello\n\nand smile");
+    let copy = deck.duplicate_slide(0);
+    deck.set_notes(copy, "Something else");
+    let deck = reopen(&deck);
+    assert_eq!(deck.notes(0), "Say hello\n\nand smile");
+    assert_eq!(deck.notes(1), "Something else");
+    keep(&deck, "notes");
+}
+
+#[test]
+fn layouts_and_backgrounds_can_be_changed() {
+    let mut deck = new_deck();
+    let title = deck.scene(0).shapes[0].id;
+    write(&mut deck, 0, shape(title), "My title");
+    let layouts = deck.layouts(Some(0));
+    deck.set_layout(0, &layouts[2].0);
+    let scene = deck.scene(0);
+    let kinds: Vec<_> = scene.shapes.iter().map(|s| s.placeholder.clone().unwrap()).collect();
+    assert_eq!(kinds[0], "title");
+    assert_eq!(kinds.len(), 3, "a title and two contents: {kinds:?}");
+    assert_eq!(text(&deck, 0, title), "My title");
+    deck.set_background(0, Some(RED));
+    assert_eq!(pixel(&deck, 0, 5.0, 5.0), RED);
+    keep(&deck, "layout");
+    deck.set_background(0, None);
+    assert_eq!(pixel(&deck, 0, 5.0, 5.0), Color::WHITE);
+    deck.set_hidden(0, true);
+    assert!(reopen(&deck).is_hidden(0));
+}
+
+#[test]
+fn links_to_slides_never_break() {
+    let mut deck = new_deck();
+    let layout = deck.layouts(Some(0))[0].0.clone();
+    deck.add_slide(Some(0), &layout);
+    let target = deck.part(1).to_owned();
+    let id = deck.add_shape(0, "rect", frame(10.0, 10.0, 50.0, 50.0));
+    let part = deck.part(0).to_owned();
+    let rel = deck.package.relate(&part, "slide", &target);
+    let link = format!(r#"<a:hlinkClick r:id="{rel}" action="ppaction://hlinksldjump"/>"#);
+    deck.root_mut(0).walk_mut(&mut |e| {
+        if e.name == "p:cNvPr" && e.number("id") == Some(id as f64) {
+            e.push(build(&link));
+        }
+    });
+    let slides = |deck: &Deck| deck.package.names().filter(|n| n.starts_with("ppt/slides/s")).count();
+    let links = |deck: &Deck, slide: usize| {
+        let mut links = 0;
+        deck.root(slide).walk(&mut |e| links += (e.local() == "hlinkClick") as usize);
+        let rels = deck.package.rels(deck.part(slide));
+        assert_eq!(rels.iter().filter(|rel| rel.kind == "slide").count(), links.min(1));
+        links
+    };
+
+    // Copies lead to the same slide, and not to a copy of it.
+    let clip = deck.copy(0, &[id]);
+    deck.paste(0, &clip, 5.0);
+    assert_eq!((links(&deck, 0), slides(&deck)), (2, 2));
+    let copy = deck.duplicate_slide(0);
+    assert_eq!((links(&deck, copy), slides(&deck)), (2, 3));
+    assert_eq!(deck.package.related(deck.part(copy), "slide"), Some(target.clone()));
+    // Another presentation does not have this slide.
+    let mut other = new_deck();
+    other.paste(0, &clip, 5.0);
+    assert_eq!((links(&other, 0), slides(&other)), (0, 1));
+
+    let index = (0..deck.len()).find(|&slide| deck.part(slide) == target).unwrap();
+    deck.remove_slide(index);
+    assert_eq!((deck.len(), links(&deck, 0), links(&deck, 1)), (2, 0, 0));
+    assert_eq!(reopen(&deck).scene(0).shapes.len(), deck.scene(0).shapes.len());
+}
+
+#[test]
+fn animations_go_away_with_their_shape() {
+    let mut deck = new_deck();
+    let ids = [0, 1].map(|_| deck.add_shape(0, "rect", frame(10.0, 10.0, 50.0, 50.0)));
+    let step = |id: u32, n: u32| {
+        format!(
+            r#"<p:par><p:cTn id="{n}0" fill="hold"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="{n}1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="{n}2" presetID="1" presetClass="entr" presetSubtype="0" fill="hold" nodeType="clickEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn id="{n}3" dur="1" fill="hold"/><p:tgtEl><p:spTgt spid="{id}"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>"#
+        )
+    };
+    let timing = build(&format!(
+        r#"<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>{}{}</p:childTnLst></p:cTn><p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst><p:bldLst><p:bldP spid="{}" grpId="0" animBg="1"/></p:bldLst></p:timing>"#,
+        step(ids[0], 1),
+        step(ids[1], 2),
+        ids[1],
+    ));
+    deck.root_mut(0).push(timing);
+    let steps = |deck: &Deck| {
+        let mut ids = Vec::new();
+        deck.root(0).walk(&mut |e| {
+            if e.name == "p:spTgt" {
+                ids.push(e.number("spid").unwrap() as u32);
+            }
+        });
+        ids
+    };
+    deck.remove_shapes(0, &ids[1..]);
+    assert_eq!(steps(&deck), ids[..1]);
+    assert!(deck.root(0).find("bldLst").is_none());
+    keep(&deck, "animation");
+    deck.remove_shapes(0, &ids[..1]);
+    assert!(deck.root(0).child("p:timing").is_none());
+}
+
+#[test]
+fn undo_goes_back_step_by_step() {
+    let mut deck = new_deck();
+    let mut history = History::default();
+    let first = deck.clone();
+    history.record(deck.clone());
+    let id = deck.add_shape(0, "rect", frame(0.0, 0.0, 10.0, 10.0));
+    let second = deck.clone();
+    history.record(deck.clone());
+    deck.remove_shapes(0, &[id]);
+    assert_eq!(deck.scene(0).shapes.len(), 2);
+    assert!(history.undo(&mut deck) && deck == second);
+    assert!(history.undo(&mut deck) && deck == first && !history.can_undo());
+    assert!(history.redo(&mut deck) && deck == second);
+    assert!(first != second);
+}
+
+#[test]
+fn saving_changes_nothing_else() {
+    let mut deck = new_deck();
+    deck.add_slide(Some(0), &deck.next_layout(Some(0)).unwrap());
+    let before = reopen(&deck);
+    let mut after = reopen(&deck);
+    after.add_shape(1, "rect", frame(0.0, 0.0, 10.0, 10.0));
+    let after = reopen(&after);
+    let changed: Vec<&str> =
+        before.package.names().filter(|n| before.package.bytes(n) != after.package.bytes(n)).collect();
+    assert_eq!(changed, [before.part(1)]);
+}

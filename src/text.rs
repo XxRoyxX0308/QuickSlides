@@ -1,0 +1,1078 @@
+//! Puts text into lines, and draws it. Also knows which letter is where, for typing.
+
+use crate::canvas::{Area, Canvas, Glyph, Letters, Paint};
+use crate::colors::Color;
+use crate::words::{Align, Bullet, Caps, Direction, Fit, Gap, Paragraph, Style, Words};
+use parley::fontique::{Collection, FontWeight, FontWidth};
+use parley::layout::{Alignment, AlignmentOptions, IndentOptions, PositionedLayoutItem};
+use parley::style::{FontFamily, FontFamilyName, FontStyle, LineHeight, OverflowWrap, StyleProperty};
+use parley::style::{BaselineShift, VerticalAlign};
+use parley::editing::{Cursor, Selection};
+use parley::{Affinity, BaseDirection, FontContext, InlineBox, Language, Layout, LayoutContext};
+use std::cell::RefCell;
+use std::ops::Range;
+use std::sync::OnceLock;
+use tiny_skia::{FillRule, Transform};
+
+/// Stands for a tab, whose width depends on what comes before it.
+const TAB: char = '\u{FFFC}';
+
+/// What letters are drawn with.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Ink {
+    color: Option<Color>,
+    highlight: Option<Color>,
+    link: Option<String>,
+}
+
+/// A place between two letters: the paragraph, and the bytes before it there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Spot {
+    pub paragraph: usize,
+    pub at: usize,
+}
+
+impl Spot {
+    pub fn new(paragraph: usize, at: usize) -> Spot {
+        Spot { paragraph, at }
+    }
+}
+
+/// Where the cursor can go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Up,
+    Down,
+    LineStart,
+    LineEnd,
+}
+
+/// Text in lines. All places are in points from the top left corner of its shape, before the
+/// text is turned.
+pub struct TextLayout {
+    blocks: Vec<Block>,
+    /// The size of the lines together.
+    pub width: f64,
+    pub height: f64,
+    direction: Direction,
+    /// The size of the area for the text.
+    area: (f64, f64),
+    origin: (f64, f64),
+}
+
+/// A paragraph.
+struct Block {
+    layout: Layout<Ink>,
+    text: Shown,
+    x: f32,
+    y: f32,
+    /// How far lines are moved, for text in several columns.
+    moved: Vec<(f32, f32)>,
+    bullet: Option<(Layout<Ink>, String, f32)>,
+    line: Gap,
+}
+
+/// The text as it is drawn. It can differ from what was typed, such as in capitals.
+struct Shown {
+    text: String,
+    /// Pairs of places in the typed and in the shown text, if they are not the same.
+    places: Vec<(usize, usize)>,
+}
+
+impl Shown {
+    fn to_shown(&self, at: usize) -> usize {
+        if self.places.is_empty() {
+            return at.min(self.text.len());
+        }
+        let index = self.places.partition_point(|p| p.0 < at);
+        self.places.get(index).map_or(self.text.len(), |p| p.1)
+    }
+
+    fn to_typed(&self, at: usize) -> usize {
+        if self.places.is_empty() {
+            return at;
+        }
+        let index = self.places.partition_point(|p| p.1 < at);
+        self.places.get(index).or(self.places.last()).map_or(0, |p| p.0)
+    }
+}
+
+struct Tools {
+    fonts: FontContext,
+    layouts: LayoutContext<Ink>,
+}
+
+fn with_tools<T>(work: impl FnOnce(&mut Tools) -> T) -> T {
+    static FONTS: OnceLock<FontContext> = OnceLock::new();
+    thread_local! {
+        static TOOLS: RefCell<Option<Tools>> = const { RefCell::new(None) };
+    }
+    TOOLS.with_borrow_mut(|tools| {
+        let tools = tools.get_or_insert_with(|| {
+            let shared = FONTS.get_or_init(|| {
+                let mut fonts = FontContext::new();
+                // All threads share what one of them has loaded.
+                fonts.collection.make_shared();
+                fonts.source_cache.make_shared();
+                fonts
+            });
+            Tools { fonts: shared.clone(), layouts: LayoutContext::new() }
+        });
+        work(tools)
+    })
+}
+
+/// The names of all fonts on this computer.
+pub fn font_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        with_tools(|tools| {
+            let names = tools.fonts.collection.family_names();
+            let mut names: Vec<String> =
+                names.filter(|n| !n.starts_with(['@', '.'])).map(str::to_owned).collect();
+            names.sort_by_key(|name| name.to_lowercase());
+            names.dedup();
+            names
+        })
+    })
+}
+
+pub fn has_font(name: &str) -> bool {
+    with_tools(|tools| find_font(&mut tools.fonts.collection, name).is_some())
+}
+
+struct Font {
+    family: String,
+    weight: Option<FontWeight>,
+    width: Option<FontWidth>,
+}
+
+/// Files know some fonts by names such as `Calibri Light`, which are a family and a weight.
+fn find_font(fonts: &mut Collection, name: &str) -> Option<Font> {
+    let name = name.trim().trim_start_matches('@');
+    if fonts.family_id(name).is_some() {
+        return Some(Font { family: name.to_owned(), weight: None, width: None });
+    }
+    const ENDS: [(&str, f32); 9] = [
+        (" ExtraLight", 200.0), (" Light", 300.0), (" Semilight", 350.0), (" Medium", 500.0),
+        (" Semibold", 600.0), (" SemiBold", 600.0), (" Demi", 600.0), (" Black", 900.0),
+        (" Heavy", 900.0),
+    ];
+    for (end, weight) in ENDS {
+        if let Some(family) = name.strip_suffix(end)
+            && fonts.family_id(family).is_some()
+        {
+            let weight = Some(FontWeight::new(weight));
+            return Some(Font { family: family.to_owned(), weight, width: None });
+        }
+    }
+    let family = name.strip_suffix(" Narrow").filter(|family| fonts.family_id(family).is_some())?;
+    Some(Font { family: family.to_owned(), weight: None, width: Some(FontWidth::CONDENSED) })
+}
+
+/// A font that looks somewhat like one that is not on this computer.
+fn similar_font(name: &str) -> &'static str {
+    let name = name.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if has(&["aptos", "segoe", "open sans", "roboto", "lato", "google sans", "source sans", "inter"]) {
+        "Segoe UI"
+    } else if has(&["mono", "courier", "consol", "code"]) {
+        "Consolas"
+    } else if has(&["serif", "times", "garamond", "roman", "georgia", "palatino", "bookman", "schoolbook", "baskerville", "caslon", "didot", "playfair", "merriweather"])
+        && !has(&["sans"])
+    {
+        "Times New Roman"
+    } else {
+        "Arial"
+    }
+}
+
+/// Fonts for letters that the chosen font does not have.
+const SPARE: [&str; 5] =
+    ["Microsoft JhengHei", "Segoe UI", "Segoe UI Symbol", "Segoe UI Emoji", "Cambria Math"];
+
+/// Everything that decides how one piece of text is set.
+struct Setting {
+    families: Vec<FontFamilyName<'static>>,
+    weight: FontWeight,
+    width: FontWidth,
+    size: f32,
+    shift: f32,
+}
+
+fn setting(fonts: &mut Collection, style: &Style, scale: f64) -> Setting {
+    let mut families = Vec::new();
+    let (mut weight, mut width) = (None, None);
+    let named = |name: String| FontFamilyName::Named(name.into());
+    for (index, name) in [&style.latin, &style.asian, &style.symbol].into_iter().enumerate() {
+        let Some(name) = name else { continue };
+        match find_font(fonts, name) {
+            Some(font) => {
+                if index == 0 {
+                    (weight, width) = (font.weight, font.width);
+                }
+                families.push(named(font.family));
+            }
+            None if index == 0 => families.push(FontFamilyName::named(similar_font(name))),
+            None => {}
+        }
+    }
+    if families.is_empty() {
+        families.push(FontFamilyName::named("Arial"));
+    }
+    let spare = match style.language.as_deref() {
+        Some(l) if l.starts_with("ja") => Some("Yu Gothic"),
+        Some(l) if l.starts_with("ko") => Some("Malgun Gothic"),
+        Some(l) if l.starts_with("zh-CN") || l.starts_with("zh-SG") => Some("Microsoft YaHei"),
+        _ => None,
+    };
+    families.extend(spare.into_iter().chain(SPARE).map(FontFamilyName::named));
+    let raised = style.shift != 0.0;
+    let size = style.size * scale * if raised { 0.66 } else { 1.0 };
+    Setting {
+        families,
+        weight: if style.bold {
+            FontWeight::BOLD
+        } else {
+            weight.unwrap_or(FontWeight::NORMAL)
+        },
+        width: width.unwrap_or(FontWidth::NORMAL),
+        size: size.max(0.5) as f32,
+        shift: (style.size * scale * style.shift) as f32,
+    }
+}
+
+fn properties(setting: &Setting, style: &Style, line: LineHeight, scale: f64) -> Vec<StyleProperty<'static, Ink>> {
+    let ink = Ink {
+        color: Some(style.color),
+        highlight: style.highlight,
+        link: style.link.clone(),
+    };
+    vec![
+        StyleProperty::FontFamily(FontFamily::List(setting.families.clone().into())),
+        StyleProperty::FontSize(setting.size),
+        StyleProperty::FontWeight(setting.weight),
+        StyleProperty::FontWidth(setting.width),
+        StyleProperty::FontStyle(if style.italic { FontStyle::Italic } else { FontStyle::Normal }),
+        StyleProperty::Locale(style.language.as_deref().and_then(|l| Language::parse(l).ok())),
+        StyleProperty::Brush(ink),
+        StyleProperty::Underline(style.underline),
+        StyleProperty::Strikethrough(style.strike),
+        StyleProperty::LetterSpacing((style.spacing * scale) as f32),
+        StyleProperty::LineHeight(line),
+        StyleProperty::VerticalAlign(VerticalAlign {
+            shift: BaselineShift::Length(setting.shift),
+            ..VerticalAlign::BASELINE
+        }),
+    ]
+}
+
+/// The height of a line in a style, at normal spacing.
+fn line_height(size: f64) -> f64 {
+    size * 1.2
+}
+
+fn points(gap: Gap, size: f64) -> f64 {
+    match gap {
+        Gap::Share(share) => share * line_height(size),
+        Gap::Points(points) => points,
+    }
+}
+
+impl TextLayout {
+    /// Sets text into an area of this size, in points.
+    pub fn new(words: &Words, width: f64, height: f64) -> TextLayout {
+        let (width, height) = match words.direction {
+            Direction::Across => (width, height),
+            _ => (height, width),
+        };
+        let [left, top, right, bottom] = words.insets;
+        let inner = ((width - left - right).max(1.0), (height - top - bottom).max(0.0));
+        let gaps = words.column_gap * (words.columns - 1) as f64;
+        let column = ((inner.0 - gaps) / words.columns as f64).max(1.0);
+
+        let mut text = with_tools(|tools| {
+            let set = |tools: &mut Tools, width| set_blocks(tools, words, width);
+            if words.wraps && !words.is_centered {
+                return set(tools, Some(column));
+            }
+            let mut text = set(tools, words.wraps.then_some(column));
+            // The lines as a whole are as wide as the longest one, so set them again for that.
+            let widest = text.width.ceil() + 0.5;
+            text = set(tools, Some(widest));
+            let align = words.paragraphs.first().map_or(Align::Left, |p| p.align);
+            let share = match align {
+                _ if words.is_centered => 0.5,
+                Align::Center => 0.5,
+                Align::Right => 1.0,
+                _ => 0.0,
+            };
+            let shift = ((inner.0 - widest) * share) as f32;
+            text.blocks.iter_mut().for_each(|block| block.x += shift);
+            text
+        });
+        if words.columns > 1 {
+            text.split_columns(inner.1, (column + words.column_gap) as f32);
+        }
+        let rest = inner.1 - text.height;
+        let down = match words.anchor {
+            crate::words::Anchor::Top => 0.0,
+            crate::words::Anchor::Middle => rest / 2.0,
+            crate::words::Anchor::Bottom => rest,
+        };
+        text.origin = (left, top + down);
+        text.direction = words.direction;
+        text.area = (width, height);
+        text
+    }
+
+    /// Moves lines that do not fit below into the next column.
+    fn split_columns(&mut self, height: f64, step: f32) {
+        let (mut column, mut start) = (0.0, 0.0);
+        let mut deepest = 0.0_f32;
+        for block in &mut self.blocks {
+            block.moved.clear();
+            for line in block.layout.lines() {
+                let metrics = line.metrics();
+                let (top, bottom) =
+                    (block.y + metrics.block_min_coord, block.y + metrics.block_max_coord);
+                if bottom - start > height as f32 + 0.5 && top > start {
+                    column += 1.0;
+                    start = top;
+                }
+                block.moved.push((column * step, -start));
+                deepest = deepest.max(bottom - start);
+            }
+        }
+        self.height = deepest as f64;
+    }
+
+    /// From the lines of the text to the shape they belong to.
+    fn transform(&self) -> Transform {
+        let (w, h) = (self.area.0 as f32, self.area.1 as f32);
+        let turned = match self.direction {
+            Direction::Across => Transform::identity(),
+            Direction::Down | Direction::DownUpright => Transform::from_row(0.0, 1.0, -1.0, 0.0, h, 0.0),
+            Direction::Up => Transform::from_row(0.0, -1.0, 1.0, 0.0, 0.0, w),
+        };
+        turned.pre_translate(self.origin.0 as f32, self.origin.1 as f32)
+    }
+
+    fn moved(block: &Block, line: usize) -> (f32, f32) {
+        let (x, y) = block.moved.get(line).copied().unwrap_or_default();
+        (block.x + x, block.y + y)
+    }
+
+    pub fn draw(&self, canvas: &mut dyn Canvas, at: Transform) {
+        let at = at.pre_concat(self.transform());
+        let is_upright = self.direction == Direction::DownUpright;
+        for block in &self.blocks {
+            for (index, line) in block.layout.lines().enumerate() {
+                let (x, y) = TextLayout::moved(block, index);
+                let place = at.pre_translate(x, y);
+                let down = baseline_shift(&line, block.line);
+                if index == 0
+                    && let Some((bullet, sign, bullet_x)) = &block.bullet
+                    && let Some(own) = bullet.lines().next()
+                {
+                    let level = line.metrics().baseline + down - own.metrics().baseline;
+                    draw_line(canvas, &own, sign, place.pre_translate(*bullet_x, level), 0.0, false);
+                }
+                draw_line(canvas, &line, &block.text.text, place, down, is_upright);
+            }
+        }
+    }
+
+    /// The place for typing that is closest to a point of the shape.
+    pub fn spot_at(&self, x: f32, y: f32) -> Spot {
+        let Some(back) = self.transform().invert() else { return Spot::default() };
+        let mut point = tiny_skia::Point::from_xy(x, y);
+        back.map_point(&mut point);
+        let mut best = (f32::MAX, Spot::default());
+        for (paragraph, block) in self.blocks.iter().enumerate() {
+            for (index, line) in block.layout.lines().enumerate() {
+                let (dx, dy) = TextLayout::moved(block, index);
+                let metrics = line.metrics();
+                let (top, bottom) = (dy + metrics.block_min_coord, dy + metrics.block_max_coord);
+                let off = |v: f32, low: f32, high: f32| (low - v).max(v - high).max(0.0);
+                let column = off(point.x, dx, dx + block.layout.width().max(1.0));
+                let columns = if block.moved.is_empty() { 0.0 } else { column * 10.0 };
+                let distance = off(point.y, top, bottom) + columns;
+                if distance < best.0 {
+                    let middle = (metrics.block_min_coord + metrics.block_max_coord) / 2.0;
+                    let cursor = Cursor::from_point(&block.layout, point.x - dx, middle);
+                    best = (distance, Spot::new(paragraph, block.text.to_typed(cursor.index())));
+                }
+            }
+        }
+        best.1
+    }
+
+    fn block(&self, spot: Spot) -> Option<(&Block, Cursor)> {
+        let block = self.blocks.get(spot.paragraph)?;
+        let at = block.text.to_shown(spot.at);
+        Some((block, Cursor::from_byte_index(&block.layout, at, Affinity::Downstream)))
+    }
+
+    /// The four corners of an area among the lines, as places in the shape.
+    fn corners(&self, block: &Block, line: usize, area: [f64; 4]) -> [(f32, f32); 4] {
+        let (dx, dy) = TextLayout::moved(block, line);
+        let [x0, y0, x1, y1] = area.map(|v| v as f32);
+        let transform = self.transform();
+        [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {
+            let mut point = tiny_skia::Point::from_xy(x + dx, y + dy);
+            transform.map_point(&mut point);
+            (point.x, point.y)
+        })
+    }
+
+    /// Where to draw the cursor.
+    pub fn cursor(&self, spot: Spot) -> Option<[(f32, f32); 4]> {
+        let (block, cursor) = self.block(spot)?;
+        let place = cursor.geometry(&block.layout, 1.0);
+        let middle = ((place.y0 + place.y1) / 2.0) as f32;
+        let line = line_at(&block.layout, middle);
+        Some(self.corners(block, line, [place.x0, place.y0, place.x1, place.y1]))
+    }
+
+    /// The areas behind chosen text.
+    pub fn selection(&self, from: Spot, to: Spot) -> Vec<[(f32, f32); 4]> {
+        let mut areas = Vec::new();
+        for (index, block) in self.blocks.iter().enumerate().take(to.paragraph + 1).skip(from.paragraph) {
+            let start = if index == from.paragraph { from.at } else { 0 };
+            let end = if index == to.paragraph { to.at } else { usize::MAX };
+            let cursor = |at| {
+                let at = block.text.to_shown(at);
+                Cursor::from_byte_index(&block.layout, at, Affinity::Downstream)
+            };
+            let selection = Selection::new(cursor(start), cursor(end.min(1 << 40)));
+            for (area, line) in selection.geometry(&block.layout) {
+                areas.push(self.corners(block, line, [area.x0, area.y0, area.x1, area.y1]));
+            }
+            // An empty paragraph in the middle shows that it is chosen, too.
+            if block.text.text.is_empty() && from.paragraph < to.paragraph {
+                let height = block.layout.height() as f64;
+                areas.push(self.corners(block, 0, [0.0, 0.0, height * 0.3, height]));
+            }
+        }
+        areas
+    }
+
+    pub fn step(&self, spot: Spot, step: Step) -> Spot {
+        let Some((block, cursor)) = self.block(spot) else { return spot };
+        let layout = &block.layout;
+        let here = |cursor: Cursor| Spot::new(spot.paragraph, block.text.to_typed(cursor.index()));
+        let next = |to: Spot, other: Option<Spot>| if to == spot { other.unwrap_or(to) } else { to };
+        let start_of_next =
+            (spot.paragraph + 1 < self.blocks.len()).then(|| Spot::new(spot.paragraph + 1, 0));
+        let end_of_last = spot.paragraph.checked_sub(1).map(|p| Spot::new(p, self.length(p)));
+        let one = Selection::from(cursor);
+        match step {
+            Step::Left => next(here(cursor.previous_visual(layout)), end_of_last),
+            Step::Right => next(here(cursor.next_visual(layout)), start_of_next),
+            Step::WordLeft => next(here(cursor.previous_logical_word(layout)), end_of_last),
+            Step::WordRight => next(here(cursor.next_logical_word(layout)), start_of_next),
+            Step::LineStart => here(one.line_start(layout, false).focus()),
+            Step::LineEnd => {
+                let end = one.line_end(layout, false).focus();
+                let to = here(end);
+                // The end of a wrapped line is also the start of the next one. Stay on this one.
+                let is_same = |s: Spot| {
+                    self.block(s).is_some_and(|(b, c)| {
+                        let line = |c: Cursor| c.geometry(&b.layout, 1.0).y0;
+                        line(c) == line(cursor)
+                    })
+                };
+                if is_same(to) || to.at == 0 { to } else { self.step(to, Step::Left) }
+            }
+            Step::Up | Step::Down => {
+                let place = cursor.geometry(layout, 1.0);
+                let line = line_at(layout, ((place.y0 + place.y1) / 2.0) as f32);
+                let x = place.x0 as f32 + block.x;
+                let (block, paragraph, line) = if step == Step::Up {
+                    if line > 0 {
+                        (block, spot.paragraph, line - 1)
+                    } else if let Some(p) = spot.paragraph.checked_sub(1) {
+                        (&self.blocks[p], p, self.blocks[p].layout.len().max(1) - 1)
+                    } else {
+                        return Spot::new(0, 0);
+                    }
+                } else if line + 1 < layout.len() {
+                    (block, spot.paragraph, line + 1)
+                } else if let Some(block) = self.blocks.get(spot.paragraph + 1) {
+                    (block, spot.paragraph + 1, 0)
+                } else {
+                    return Spot::new(spot.paragraph, self.length(spot.paragraph));
+                };
+                let Some(line) = block.layout.get(line) else { return spot };
+                let m = line.metrics();
+                let middle = (m.block_min_coord + m.block_max_coord) / 2.0;
+                let cursor = Cursor::from_point(&block.layout, x - block.x, middle);
+                Spot::new(paragraph, block.text.to_typed(cursor.index()))
+            }
+        }
+    }
+
+    /// The bytes in a paragraph.
+    fn length(&self, paragraph: usize) -> usize {
+        let text = &self.blocks[paragraph].text;
+        if text.places.is_empty() { text.text.len() } else { text.places.last().map_or(0, |p| p.0) }
+    }
+
+    /// The word around a place.
+    pub fn word(&self, spot: Spot) -> (Spot, Spot) {
+        let Some(block) = self.blocks.get(spot.paragraph) else { return (spot, spot) };
+        let text = &block.text.text;
+        let at = block.text.to_shown(spot.at);
+        // Letters of a kind belong together. Chinese has no spaces, so each letter is a word.
+        let kind = |c: char| match c {
+            c if c.is_whitespace() => 0,
+            '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' => 3,
+            c if c.is_alphanumeric() || c == '_' || c == '\'' => 1,
+            _ => 2,
+        };
+        let Some(own) = text[at..].chars().next().or_else(|| text[..at].chars().next_back()).map(kind)
+        else {
+            return (spot, spot);
+        };
+        let before = text[..at].chars().rev().take_while(|&c| kind(c) == own && own != 3);
+        let start = at - before.map(char::len_utf8).sum::<usize>();
+        let after = text[at..].chars().take_while(|&c| kind(c) == own);
+        let after = after.take(if own == 3 { 1 } else { usize::MAX });
+        let end = at + after.map(char::len_utf8).sum::<usize>();
+        let place = |at| Spot::new(spot.paragraph, block.text.to_typed(at));
+        (place(start), place(end))
+    }
+}
+
+fn line_at(layout: &Layout<Ink>, y: f32) -> usize {
+    let is_above = |line: &parley::Line<Ink>| line.metrics().block_max_coord <= y;
+    layout.lines().take_while(is_above).count().min(layout.len().max(1) - 1)
+}
+
+/// PowerPoint puts all space between lines above the letters, not half above and half below.
+fn baseline_shift(line: &parley::Line<Ink>, gap: Gap) -> f32 {
+    let metrics = line.metrics();
+    let (mut ascent, mut descent) = (0.0_f32, 0.0_f32);
+    for run in line.runs() {
+        let m = run.font_metrics();
+        ascent = ascent.max(m.ascent);
+        descent = descent.max(m.descent);
+    }
+    if ascent + descent == 0.0 {
+        return 0.0;
+    }
+    let height = metrics.block_max_coord - metrics.block_min_coord;
+    let below = match gap {
+        Gap::Share(_) => descent,
+        Gap::Points(_) => height * descent / (ascent + descent),
+    };
+    metrics.block_min_coord + height - below - metrics.baseline
+}
+
+fn draw_line(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, text: &str, at: Transform, down: f32, is_upright: bool) {
+    let metrics = line.metrics();
+    for item in line.items() {
+        let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+        let style = run.style();
+        let Some(color) = style.brush.color else { continue };
+        let (x, width) = (run.offset(), run.advance());
+        let base = run.baseline() + down;
+        let font = run.run().font_metrics();
+        let area = |y: f32, h: f32| Area { x, y, w: width, h };
+        if let Some(highlight) = style.brush.highlight
+            && let Some(path) = area(base - font.ascent, font.ascent + font.descent).path()
+        {
+            canvas.fill(&path, &Paint::Solid(highlight), FillRule::Winding, at);
+        }
+        let mut bars = Vec::new();
+        if let Some(line) = &style.underline {
+            let offset = line.offset.unwrap_or(font.underline_offset);
+            let size = line.size.unwrap_or(font.underline_size).max(0.4);
+            bars.push(area(base - offset, size));
+        }
+        if let Some(line) = &style.strikethrough {
+            let offset = line.offset.unwrap_or(font.strikethrough_offset);
+            let size = line.size.unwrap_or(font.strikethrough_size).max(0.4);
+            bars.push(area(base - offset, size));
+        }
+        for bar in bars {
+            if let Some(path) = bar.path() {
+                canvas.fill(&path, &Paint::Solid(color), FillRule::Winding, at);
+            }
+        }
+        if let Some(link) = &style.brush.link {
+            let top = metrics.block_min_coord;
+            canvas.link(area(top, metrics.block_max_coord - top), link, at);
+        }
+
+        // The glyphs of a run come without the letters they stand for, so go through both.
+        let mut glyphs = Vec::new();
+        let mut ranges = glyph_ranges(&run);
+        for glyph in run.positioned_glyphs() {
+            let range = ranges.next().unwrap_or(0..0);
+            let letter = text.get(range.clone()).and_then(|t| t.chars().next());
+            if matches!(letter, Some('\n' | '\t' | TAB)) {
+                continue;
+            }
+            glyphs.push(Glyph {
+                id: glyph.id,
+                x: glyph.x,
+                y: glyph.y + down,
+                advance: glyph.advance,
+                range,
+                is_upright: is_upright && letter.is_some_and(stays_upright),
+            });
+        }
+        let synthesis = run.run().synthesis();
+        let coords: Vec<i16> = run.run().normalized_coords().iter().map(|c| c.to_bits()).collect();
+        canvas.letters(
+            &Letters {
+                font: run.run().font(),
+                coords: &coords,
+                size: run.run().font_size(),
+                color,
+                fake_bold: synthesis.embolden(),
+                slant: synthesis.skew().map_or(0.0, |angle| -angle.to_radians().tan()),
+                glyphs,
+                text,
+            },
+            at,
+        );
+    }
+}
+
+/// The letters that each glyph of a run stands for, in the order in which they are drawn.
+fn glyph_ranges<'a>(run: &parley::GlyphRun<'a, Ink>) -> impl Iterator<Item = Range<usize>> {
+    let start = run.offset();
+    let end = start + run.advance();
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut x = None;
+    for cluster in run.run().visual_clusters() {
+        // Letters that are joined into one sign belong to it together.
+        if cluster.is_ligature_continuation()
+            && let Some(last) = ranges.last_mut()
+        {
+            let own = cluster.text_range();
+            *last = last.start.min(own.start)..last.end.max(own.end);
+        }
+        let from = *x.get_or_insert_with(|| cluster.visual_offset().unwrap_or(start));
+        let middle = from + cluster.advance() / 2.0;
+        x = Some(from + cluster.advance());
+        let is_inside = middle >= start - 0.01 && middle <= end + 0.01;
+        if is_inside && cluster.style_index() == run.style_index() {
+            ranges.extend(cluster.glyphs().map(|_| cluster.text_range()));
+        }
+    }
+    ranges.into_iter()
+}
+
+fn stays_upright(c: char) -> bool {
+    matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF00}'..='\u{FF60}' | '\u{20000}'..='\u{3FFFF}')
+        // Brackets and dashes turn with the line.
+        && !matches!(c, '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301F}' | '\u{30FC}' | '\u{FF08}'
+            | '\u{FF09}' | '\u{FF0D}' | '\u{FF3B}' | '\u{FF3D}' | '\u{FF5B}'..='\u{FF5E}')
+}
+
+fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>) -> TextLayout {
+    let (scale, less) = match words.fit {
+        Fit::Shrink { size, spacing } => (size, 1.0 - spacing),
+        _ => (1.0, 0.0),
+    };
+    let mut blocks = Vec::new();
+    let mut numbers = Numbers::default();
+    let (mut y, mut widest) = (0.0, 0.0_f64);
+    let mut space_after = 0.0;
+    for (index, paragraph) in words.paragraphs.iter().enumerate() {
+        let first = paragraph.pieces.iter().find(|p| !p.text.is_empty()).map(|p| &p.style);
+        let first = first.unwrap_or(&paragraph.end);
+        let space = |gap| points(gap, first.size) * scale;
+        if index > 0 {
+            y += space_after + space(paragraph.before);
+        }
+        space_after = space(paragraph.after);
+        let number = numbers.next(paragraph);
+        let mut block = set_block(tools, paragraph, first, number, width, scale, less);
+        block.y = y as f32;
+        y += block.layout.height() as f64;
+        let indent = block.layout.lines().next().map_or(0.0, |l| l.metrics().indent);
+        let own = block.layout.lines().enumerate().map(|(i, line)| {
+            let m = line.metrics();
+            m.advance - m.hanging_advance + if i == 0 { indent } else { 0.0 }
+        });
+        widest = widest.max(own.fold(0.0, f32::max) as f64 + paragraph.left);
+        blocks.push(block);
+    }
+    TextLayout {
+        blocks,
+        width: widest,
+        height: y,
+        direction: Direction::Across,
+        area: (0.0, 0.0),
+        origin: (0.0, 0.0),
+    }
+}
+
+fn set_block(
+    tools: &mut Tools,
+    paragraph: &Paragraph,
+    first: &Style,
+    number: usize,
+    width: Option<f64>,
+    scale: f64,
+    less: f64,
+) -> Block {
+    let line = match paragraph.line {
+        Gap::Share(share) => LineHeight::MetricsRelative((share - less).max(0.1) as f32),
+        Gap::Points(points) => LineHeight::Absolute((points * scale) as f32),
+    };
+    // Bullets stand in the space that the first line leaves free.
+    let mut indent = paragraph.indent;
+    let bullet = bullet_text(&paragraph.bullet, number)
+        .filter(|_| paragraph.pieces.iter().any(|p| !p.text.is_empty()));
+    let bullet = bullet.map(|sign| {
+        let size = match paragraph.bullet_size {
+            Gap::Share(share) => first.size * share.clamp(0.25, 4.0),
+            Gap::Points(points) => points,
+        };
+        let style = Style {
+            size,
+            color: paragraph.bullet_color.unwrap_or(first.color),
+            latin: paragraph.bullet_font.clone().or_else(|| first.latin.clone()),
+            underline: false,
+            strike: false,
+            highlight: None,
+            link: None,
+            shift: 0.0,
+            spacing: 0.0,
+            ..first.clone()
+        };
+        let layout = set_line(tools, &sign, &style, scale);
+        let needed = layout.width() as f64 + size * scale * 0.2;
+        let x = paragraph.left + paragraph.indent;
+        indent = (paragraph.indent + needed).max(0.0);
+        (layout, sign, x)
+    });
+
+    let (text, runs) = shown_text(paragraph);
+    let mut layout = Layout::new();
+    let settings: Vec<_> = runs
+        .iter()
+        .map(|(range, style)| {
+            let size = scale * if style.1 { 0.8 } else { 1.0 };
+            let setting = setting(&mut tools.fonts.collection, style.0, size);
+            (range.clone(), properties(&setting, style.0, line, scale))
+        })
+        .collect();
+    // Every line is at least as high as the general style, so that is the smallest one.
+    let least = runs.iter().filter(|(range, _)| !range.is_empty()).map(|(_, style)| style.0);
+    let least = least.min_by(|a, b| a.size.total_cmp(&b.size)).unwrap_or(first);
+    let base = setting(&mut tools.fonts.collection, least, scale);
+    let mut builder = tools.layouts.ranged_builder(&mut tools.fonts, &text.text, 1.0, false);
+    for property in properties(&base, least, line, scale) {
+        // Only letters are raised or lowered, not the line itself.
+        if !matches!(property, StyleProperty::VerticalAlign(_)) {
+            builder.push_default(property);
+        }
+    }
+    builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+    for (range, properties) in settings {
+        for property in properties {
+            builder.push(property, range.clone());
+        }
+    }
+    let direction = if paragraph.is_rtl { BaseDirection::Rtl } else { BaseDirection::Ltr };
+    builder.set_base_direction(direction);
+    let tabs: Vec<usize> = text.text.match_indices(TAB).map(|(at, _)| at).collect();
+    for (id, &index) in tabs.iter().enumerate() {
+        builder.push_inline_box(InlineBox {
+            id: id as u64,
+            index,
+            width: 0.0,
+            height: 0.0,
+            baseline: None,
+            vertical_align: VerticalAlign::BASELINE,
+        });
+    }
+    builder.build_into(&mut layout, &text.text);
+
+    layout.set_text_indent(indent as f32, IndentOptions::default());
+    let align = match paragraph.align {
+        // Which side is the start depends on the direction of the text.
+        Align::Left if paragraph.is_rtl => Alignment::Right,
+        Align::Left => Alignment::Left,
+        Align::Center => Alignment::Center,
+        Align::Right => Alignment::Right,
+        Align::Justify => Alignment::Justify,
+    };
+    let room = width.map(|w| (w - paragraph.left).max(1.0) as f32);
+    if !tabs.is_empty() {
+        set_tabs(&mut layout, paragraph, &tabs, room);
+    }
+    layout.set_alignment(align, AlignmentOptions::default());
+    layout.break_all_lines(room);
+    let x = if paragraph.is_rtl { 0.0 } else { paragraph.left as f32 };
+    let bullet = bullet.map(|(bullet, sign, at)| {
+        // Next to the first line, wherever that begins.
+        let line = layout.lines().next().map_or(0.0, |l| l.metrics().offset - indent as f32);
+        let x = match (paragraph.is_rtl, room) {
+            (true, Some(room)) => room + paragraph.left as f32 - at as f32 - bullet.width(),
+            (_, _) => at as f32 - x + if align == Alignment::Left { 0.0 } else { line },
+        };
+        (bullet, sign, x)
+    });
+    Block { layout, text, x, y: 0.0, moved: Vec::new(), bullet, line: paragraph.line }
+}
+
+/// A single line in one style, such as a bullet.
+fn set_line(tools: &mut Tools, text: &str, style: &Style, scale: f64) -> Layout<Ink> {
+    let setting = setting(&mut tools.fonts.collection, style, scale);
+    let mut builder = tools.layouts.ranged_builder(&mut tools.fonts, text, 1.0, false);
+    for property in properties(&setting, style, LineHeight::MetricsRelative(1.0), scale) {
+        builder.push_default(property);
+    }
+    let mut layout = builder.build(text);
+    layout.break_all_lines(None);
+    layout
+}
+
+/// Widens each tab so that the text after it begins at the next stop.
+fn set_tabs(layout: &mut Layout<Ink>, paragraph: &Paragraph, tabs: &[usize], room: Option<f32>) {
+    layout.set_alignment(Alignment::Left, AlignmentOptions::default());
+    for index in 0..tabs.len() {
+        layout.break_all_lines(room);
+        let caret = |at: usize| layout.primary_caret(at).map(|(line, x)| (line.metrics().baseline, x));
+        let Some((line, x)) = caret(tabs[index]) else { continue };
+        let x = x as f64 + paragraph.left;
+        let stops = paragraph.tabs.iter().filter(|(stop, _)| *stop > x + 0.5);
+        let own = stops.min_by(|a, b| a.0.total_cmp(&b.0)).copied();
+        let usual = ((x + 0.5) / paragraph.tab_size).floor() * paragraph.tab_size + paragraph.tab_size;
+        // Hanging paragraphs have a stop where their other lines begin.
+        let hanging = (paragraph.indent < 0.0 && x + 0.5 < paragraph.left).then_some(paragraph.left);
+        let (stop, align) = own.unwrap_or((hanging.unwrap_or(usual), Align::Left));
+        let mut width = stop - x;
+        if align != Align::Left {
+            // The text up to the next tab ends at the stop, or has its middle there.
+            let end = tabs.get(index + 1).copied().unwrap_or(layout.text_len());
+            let start = tabs[index] + TAB.len_utf8();
+            if let (Some((_, from)), Some((below, to))) = (caret(start), caret(end))
+                && below == line
+            {
+                let text = (to - from) as f64;
+                width -= if align == Align::Center { text / 2.0 } else { text };
+            }
+        }
+        layout.edit_inline_box(index, |tab| tab.width = width.max(1.0) as f32);
+    }
+}
+
+/// The text of a paragraph as it is drawn, and the styles of its parts. The second value of a
+/// style is true for letters that stand in for small ones, in small capitals.
+#[expect(clippy::type_complexity, reason = "only used once")]
+fn shown_text(paragraph: &Paragraph) -> (Shown, Vec<(Range<usize>, (&Style, bool))>) {
+    let is_plain = |p: &crate::words::Piece| p.style.caps == Caps::None && !p.text.contains('\t');
+    let mut text = String::new();
+    let mut runs: Vec<(Range<usize>, (&Style, bool))> = Vec::new();
+    if paragraph.pieces.iter().all(is_plain) {
+        for piece in &paragraph.pieces {
+            let start = text.len();
+            text.push_str(&piece.text);
+            runs.push((start..text.len(), (&piece.style, false)));
+        }
+        return (Shown { text, places: Vec::new() }, runs);
+    }
+    let mut places = Vec::new();
+    let mut typed = 0;
+    for piece in &paragraph.pieces {
+        for c in piece.text.chars() {
+            places.push((typed, text.len()));
+            let start = text.len();
+            let is_small = piece.style.caps == Caps::Small && c.is_lowercase();
+            match c {
+                '\t' => text.push(TAB),
+                c if piece.style.caps != Caps::None => text.extend(c.to_uppercase()),
+                c => text.push(c),
+            }
+            typed += c.len_utf8();
+            let style = (&piece.style, is_small);
+            match runs.last_mut() {
+                Some((range, last)) if std::ptr::eq(last.0, style.0) && last.1 == style.1 => {
+                    range.end = text.len();
+                }
+                _ => runs.push((start..text.len(), style)),
+            }
+        }
+    }
+    places.push((typed, text.len()));
+    (Shown { text, places }, runs)
+}
+
+/// Counts numbered paragraphs, separately for each level.
+#[derive(Default)]
+struct Numbers {
+    counts: [Option<(String, usize)>; 9],
+}
+
+impl Numbers {
+    fn next(&mut self, paragraph: &Paragraph) -> usize {
+        // Empty paragraphs show no number, and do not take one either.
+        if paragraph.pieces.iter().all(|p| p.text.is_empty()) {
+            return 0;
+        }
+        for deeper in &mut self.counts[paragraph.level + 1..] {
+            *deeper = None;
+        }
+        let count = &mut self.counts[paragraph.level];
+        let Bullet::Number(kind, start) = &paragraph.bullet else {
+            *count = None;
+            return 0;
+        };
+        let number = match count {
+            Some((last, number)) if last == kind => *number + 1,
+            _ => *start,
+        };
+        *count = Some((kind.clone(), number));
+        number
+    }
+}
+
+fn bullet_text(bullet: &Bullet, number: usize) -> Option<String> {
+    match bullet {
+        Bullet::None => None,
+        Bullet::Sign(sign) => Some(sign.clone()),
+        Bullet::Number(kind, _) => Some(number_text(kind, number)),
+    }
+}
+
+/// Writes a number in one of the ways that PowerPoint has names for.
+fn number_text(kind: &str, number: usize) -> String {
+    let ends = [("ParenBoth", "(", ")"), ("ParenR", "", ")"), ("Period", "", "."), ("Plain", "", "")];
+    let (form, before, after) = ends
+        .iter()
+        .find_map(|(end, before, after)| Some((kind.strip_suffix(end)?, *before, *after)))
+        .unwrap_or((kind, "", ""));
+    let digits = |zero: char, number: usize| -> String {
+        let digit = |c: char| char::from_u32(zero as u32 + c as u32 - '0' as u32).unwrap_or(c);
+        number.to_string().chars().map(digit).collect()
+    };
+    let number = match form {
+        "alphaLc" => letters(number).to_lowercase(),
+        "alphaUc" => letters(number),
+        "romanLc" => roman(number).to_lowercase(),
+        "romanUc" => roman(number),
+        "arabicDb" => digits('\u{FF10}', number),
+        "ea1Cht" | "ea1Chs" | "ea1JpnKor" => chinese(number),
+        "circleNumDb" | "circleNumWdWhite" if number <= 20 => {
+            char::from_u32(0x2460 + number as u32 - 1).unwrap_or('?').to_string()
+        }
+        "circleNumWdBlack" if number <= 10 => {
+            char::from_u32(0x2776 + number as u32 - 1).unwrap_or('?').to_string()
+        }
+        _ => number.to_string(),
+    };
+    format!("{before}{number}{after}")
+}
+
+/// A to Z, and then AA, BB and so on.
+fn letters(number: usize) -> String {
+    let index = number.max(1) - 1;
+    let letter = (b'A' + (index % 26) as u8) as char;
+    std::iter::repeat_n(letter, (index / 26 + 1).min(20)).collect()
+}
+
+fn roman(mut number: usize) -> String {
+    const PARTS: [(usize, &str); 13] = [
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"),
+        (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ];
+    let mut text = String::new();
+    number = number.min(9999);
+    for (value, sign) in PARTS {
+        while number >= value {
+            text.push_str(sign);
+            number -= value;
+        }
+    }
+    text
+}
+
+fn chinese(number: usize) -> String {
+    const DIGITS: [char; 10] = [
+        '\u{3007}', '\u{4E00}', '\u{4E8C}', '\u{4E09}', '\u{56DB}', '\u{4E94}', '\u{516D}',
+        '\u{4E03}', '\u{516B}', '\u{4E5D}',
+    ];
+    let ten = '\u{5341}';
+    match number {
+        0..10 => DIGITS[number].to_string(),
+        10..100 => {
+            let mut text = String::new();
+            if number >= 20 {
+                text.push(DIGITS[number / 10]);
+            }
+            text.push(ten);
+            if !number.is_multiple_of(10) {
+                text.push(DIGITS[number % 10]);
+            }
+            text
+        }
+        _ => number.to_string().bytes().map(|d| DIGITS[(d - b'0') as usize]).collect(),
+    }
+}
+
+/// A short text in one style, such as the name of an axis. Places are in points.
+pub struct Label {
+    layout: Layout<Ink>,
+    text: String,
+}
+
+impl Label {
+    pub fn new(text: &str, style: &Style) -> Label {
+        let layout = with_tools(|tools| set_line(tools, text, style, 1.0));
+        Label { layout, text: text.to_owned() }
+    }
+
+    pub fn width(&self) -> f32 {
+        self.layout.width()
+    }
+
+    pub fn height(&self) -> f32 {
+        self.layout.height()
+    }
+
+    /// Draws it with its top left corner at the origin.
+    pub fn draw(&self, canvas: &mut dyn Canvas, at: Transform) {
+        for line in self.layout.lines() {
+            draw_line(canvas, &line, &self.text, at, 0.0, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::words::Piece;
+
+    #[test]
+    fn large_letters_only_make_their_own_line_higher() {
+        let look = crate::blank::new(&crate::blank::DESIGNS[0]);
+        let scene = look.scene(0);
+        let mut words = scene.shapes.iter().find_map(|s| s.words.clone()).unwrap();
+        let mut height = |texts: &[(&str, f64)]| {
+            let paragraph = &mut words.paragraphs[0];
+            let piece = |(text, size): &(&str, f64)| {
+                let style = Style { size: *size, ..paragraph.end.clone() };
+                Piece { text: (*text).to_owned(), style }
+            };
+            paragraph.pieces = texts.iter().map(piece).collect();
+            TextLayout::new(&words, 800.0, 400.0).height
+        };
+        let (large, small) = (height(&[("A", 100.0)]), height(&[("b", 10.0)]));
+        let both = height(&[("A", 100.0), ("\nb", 10.0)]);
+        assert!((both - large - small).abs() < 1.0, "{both} is not {large} and {small}");
+    }
+}
