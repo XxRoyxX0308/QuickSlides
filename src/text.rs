@@ -367,23 +367,33 @@ impl TextLayout {
         (block.x + x, block.y + y)
     }
 
+    /// All lines, each with its paragraph, its number in there, and the transform to its place.
+    fn lines(&self, at: Transform) -> impl Iterator<Item = (&Block, usize, parley::Line<'_, Ink>, Transform)> {
+        self.blocks.iter().flat_map(move |block| {
+            block.layout.lines().enumerate().map(move |(index, line)| {
+                let (x, y) = TextLayout::moved(block, index);
+                (block, index, line, at.pre_translate(x, y))
+            })
+        })
+    }
+
     pub fn draw(&self, canvas: &mut dyn Canvas, at: Transform) {
         let at = at.pre_concat(self.transform());
         let is_upright = self.direction == Direction::DownUpright;
-        for block in &self.blocks {
-            for (index, line) in block.layout.lines().enumerate() {
-                let (x, y) = TextLayout::moved(block, index);
-                let place = at.pre_translate(x, y);
-                let down = baseline_shift(&line, block.line);
-                if index == 0
-                    && let Some((bullet, sign, bullet_x)) = &block.bullet
-                    && let Some(own) = bullet.lines().next()
-                {
-                    let level = line.metrics().baseline + down - own.metrics().baseline;
-                    draw_line(canvas, &own, sign, place.pre_translate(*bullet_x, level), 0.0, false);
-                }
-                draw_line(canvas, &line, &block.text.text, place, down, is_upright);
+        // All highlights come first, so that none of them covers letters of the line before.
+        for (block, _, line, place) in self.lines(at) {
+            draw_highlights(canvas, &line, place, baseline_shift(&line, block.line));
+        }
+        for (block, index, line, place) in self.lines(at) {
+            let down = baseline_shift(&line, block.line);
+            if index == 0
+                && let Some((bullet, sign, bullet_x)) = &block.bullet
+                && let Some(own) = bullet.lines().next()
+            {
+                let level = line.metrics().baseline + down - own.metrics().baseline;
+                draw_line(canvas, &own, sign, place.pre_translate(*bullet_x, level), 0.0, false);
             }
+            draw_line(canvas, &line, &block.text.text, place, down, is_upright);
         }
     }
 
@@ -574,40 +584,94 @@ fn baseline_shift(line: &parley::Line<Ink>, gap: Gap) -> f32 {
     metrics.block_min_coord + height - below - metrics.baseline
 }
 
+/// Where the lines below and across letters and their highlight begin, seen from the baseline, and
+/// how high they are, as shares of the size of the letters. Every font has its own idea of this, but
+/// what goes across Latin and Chinese letters should be one straight bar.
+const UNDERLINE: f32 = 0.12;
+const STRIKE: f32 = -0.32;
+const BAR: f32 = 0.06;
+const HIGHLIGHT: (f32, f32) = (-0.95, 1.2);
+
+/// A bar along letters.
+#[derive(Clone, Copy)]
+struct Bar {
+    from: f32,
+    to: f32,
+    color: Color,
+    baseline: f32,
+    /// The size of the largest letters.
+    size: f32,
+}
+
+/// The bars that a line needs. Those that touch each other are level. The color is `None` for
+/// letters without a bar.
+fn bars(line: &parley::Line<Ink>, color: impl Fn(&parley::GlyphRun<Ink>) -> Option<Color>) -> Vec<Bar> {
+    let mut bars: Vec<Bar> = Vec::new();
+    // Where the bars that touch each other begin.
+    let mut first = None;
+    for item in line.items() {
+        let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+        let Some(color) = color(&run) else {
+            first = None;
+            continue;
+        };
+        let from = run.offset();
+        let size = run.run().font_size();
+        let new = Bar { from, to: from + run.advance(), color, baseline: run.baseline(), size };
+        let start = *first.get_or_insert(bars.len());
+        match bars[start..].last_mut() {
+            Some(last) if last.color == color => last.to = new.to,
+            // A tab can lie between them.
+            Some(last) => {
+                last.to = from;
+                bars.push(new);
+            }
+            None => bars.push(new),
+        }
+        level(&mut bars[start..], new);
+    }
+    bars
+}
+
+/// Puts bars at the place that the largest letters need. One more bar counts for this, too.
+fn level(bars: &mut [Bar], more: Bar) {
+    let size = bars.iter().map(|bar| bar.size).fold(more.size, f32::max);
+    let baseline = bars.iter().map(|bar| bar.baseline).fold(more.baseline, f32::max);
+    bars.iter_mut().for_each(|bar| (bar.size, bar.baseline) = (size, baseline));
+}
+
+fn draw_bars(canvas: &mut dyn Canvas, bars: Vec<Bar>, (start, height): (f32, f32), at: Transform, down: f32) {
+    for bar in bars {
+        let (y, h) = (bar.baseline + down + start * bar.size, (height * bar.size).max(0.4));
+        if let Some(path) = (Area { x: bar.from, y, w: bar.to - bar.from, h }).path() {
+            canvas.fill(&path, &Paint::Solid(bar.color), FillRule::Winding, at);
+        }
+    }
+}
+
+/// All highlights in a line are equally high, also with other letters between them.
+fn draw_highlights(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, at: Transform, down: f32) {
+    let mut bars = bars(line, |run| run.style().brush.highlight);
+    if let Some(first) = bars.first().copied() {
+        level(&mut bars, first);
+        draw_bars(canvas, bars, HIGHLIGHT, at, down);
+    }
+}
+
 fn draw_line(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, text: &str, at: Transform, down: f32, is_upright: bool) {
     let metrics = line.metrics();
+    let below = bars(line, |run| run.style().brush.color.filter(|_| run.style().underline.is_some()));
+    draw_bars(canvas, below, (UNDERLINE, BAR), at, down);
+    let across = bars(line, |run| run.style().brush.color.filter(|_| run.style().strikethrough.is_some()));
+    draw_bars(canvas, across, (STRIKE, BAR), at, down);
     for item in line.items() {
         let PositionedLayoutItem::GlyphRun(run) = item else { continue };
         let style = run.style();
         let Some(color) = style.brush.color else { continue };
         let (x, width) = (run.offset(), run.advance());
-        let base = run.baseline() + down;
-        let font = run.run().font_metrics();
-        let area = |y: f32, h: f32| Area { x, y, w: width, h };
-        if let Some(highlight) = style.brush.highlight
-            && let Some(path) = area(base - font.ascent, font.ascent + font.descent).path()
-        {
-            canvas.fill(&path, &Paint::Solid(highlight), FillRule::Winding, at);
-        }
-        let mut bars = Vec::new();
-        if let Some(line) = &style.underline {
-            let offset = line.offset.unwrap_or(font.underline_offset);
-            let size = line.size.unwrap_or(font.underline_size).max(0.4);
-            bars.push(area(base - offset, size));
-        }
-        if let Some(line) = &style.strikethrough {
-            let offset = line.offset.unwrap_or(font.strikethrough_offset);
-            let size = line.size.unwrap_or(font.strikethrough_size).max(0.4);
-            bars.push(area(base - offset, size));
-        }
-        for bar in bars {
-            if let Some(path) = bar.path() {
-                canvas.fill(&path, &Paint::Solid(color), FillRule::Winding, at);
-            }
-        }
         if let Some(link) = &style.brush.link {
             let top = metrics.block_min_coord;
-            canvas.link(area(top, metrics.block_max_coord - top), link, at);
+            canvas.link(Area { x, y: top, w: width, h: metrics.block_max_coord - top }, link, at);
         }
 
         // The glyphs of a run come without the letters they stand for, so go through both.

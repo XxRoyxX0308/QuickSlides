@@ -931,7 +931,7 @@ pub fn read_text(text_box: Record, client: Option<Record>, page: &Page) -> Optio
             }
         }
         let mut paragraph = Paragraph { level, lines, ..Paragraph::default() };
-        let letters_at = |at: usize| {
+        let letters_at = |at: usize, is_link: bool| {
             let run = letter_runs.iter().find(|run| at < run.0).or(letter_runs.last());
             let Look { mut letters, symbols, .. } = run.map(|run| run.1.clone()).unwrap_or_default();
             if units.get(at).is_some_and(|unit| (0xF000..=0xF0FF).contains(unit)) {
@@ -939,8 +939,13 @@ pub fn read_text(text_box: Record, client: Option<Record>, page: &Page) -> Optio
             }
             if letters.ink.is_none() && !page.scheme.is_design {
                 // The master has other colors than this slide.
-                let index = if matches!(kind, 0 | 6) { 3 } else { 1 };
+                let index = match kind {
+                    _ if is_link => 6,
+                    0 | 6 => 3,
+                    _ => 1,
+                };
                 letters.ink = Some(page.scheme.ink(index));
+                letters.underline = letters.underline.or(is_link.then_some(true));
             }
             letters
         };
@@ -948,7 +953,7 @@ pub fn read_text(text_box: Record, client: Option<Record>, page: &Page) -> Optio
         while at < end {
             if let Some((field, text)) = fields.get(&at) {
                 let field = Some(*field).filter(|f| !f.is_empty());
-                paragraph.runs.push(Run { text: text.clone(), letters: letters_at(at), field, link: None });
+                paragraph.runs.push(Run { text: text.clone(), letters: letters_at(at, false), field, link: None });
                 at += 1;
                 continue;
             }
@@ -960,13 +965,13 @@ pub fn read_text(text_box: Record, client: Option<Record>, page: &Page) -> Optio
             let text = String::from_utf16_lossy(&units[at..stop]).replace('\u{b}', "\n");
             paragraph.runs.push(Run {
                 text,
-                letters: letters_at(at),
+                letters: letters_at(at, link.is_some()),
                 field: None,
                 link: link.map(|link| link.2.clone()),
             });
             at = stop;
         }
-        paragraph.end = letters_at(end);
+        paragraph.end = letters_at(end, false);
         paragraphs.push(paragraph);
         start = end + 1;
     }

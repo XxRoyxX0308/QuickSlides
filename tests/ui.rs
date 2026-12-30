@@ -4,7 +4,10 @@
 mod common;
 
 use common::folder;
-use eframe::egui::{Event, ImeEvent, Key, Modifiers, PointerButton, Pos2, Role, Vec2, vec2};
+use eframe::egui::{
+    CursorIcon, Event, ImeEvent, Key, Modifiers, OutputCommand, PointerButton, Pos2, Role, Vec2, pos2,
+    vec2,
+};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use quickslides::app::QuickSlides;
@@ -14,6 +17,7 @@ use quickslides::lang::Lang;
 use quickslides::scene::{Body, Frame};
 use quickslides::store::Store;
 use quickslides::style::Fill;
+use quickslides::typing::LetterChange;
 use quickslides::words::{Align, Bullet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -29,7 +33,7 @@ impl Window {
     fn open(name: &str) -> Window {
         let dir = folder(name);
         let store_dir = dir.clone();
-        let mut harness = Harness::builder().with_size(SIZE).wgpu().build_ui_state(
+        let mut harness = Harness::builder().with_size(SIZE).with_render_cursor(false).wgpu().build_ui_state(
             move |ui, app: &mut Option<QuickSlides>| match app {
                 Some(app) => app.draw(ui),
                 // Fonts take effect on the next frame, so draw nothing on the first one.
@@ -142,6 +146,16 @@ impl Window {
         }
         self.button(to, false, modifiers);
         self.harness.run_steps(3);
+    }
+
+    /// The color at a place of the window, with the mouse somewhere.
+    fn color(&mut self, mouse: Pos2, at: Pos2) -> [u8; 3] {
+        self.harness.hover_at(mouse);
+        self.settle();
+        let image = self.harness.render().expect("the window can be drawn");
+        let at = at * self.harness.ctx.pixels_per_point();
+        let [r, g, b, _] = image.get_pixel(at.x as u32, at.y as u32).0;
+        [r, g, b]
     }
 
     fn selected(&mut self) -> quickslides::scene::Shape {
@@ -486,4 +500,183 @@ fn the_language_can_be_changed() {
     w.shot("chinese_editor");
     // The choice is remembered.
     assert_eq!(Store::new(w.dir.clone()).load().lang, Lang::TraditionalChinese);
+}
+
+#[test]
+fn new_text_lies_in_front_of_everything() {
+    let mut w = Window::with_new("front");
+    w.press("New slide");
+    // Something large that covers the whole slide, below the new text.
+    w.document().add_shape("rect");
+    let below = w.selected().id;
+    w.document().edit(|deck, slide| {
+        deck.set_frame(slide, below, Frame { x: 0.0, y: 0.0, w: 960.0, h: 540.0, ..Frame::default() });
+    });
+    w.press("Text");
+    let text = w.selected().id;
+    assert_ne!(text, below);
+    assert_eq!(w.document().scene().shapes.last().unwrap().id, text);
+    let old = w.place();
+
+    // Even before anything is typed, its sides and its frame belong to it.
+    let right = (old.x + old.w, old.center().1);
+    w.drag(right, (right.0 - 120.0, right.1));
+    assert_eq!(w.selected().id, text);
+    assert!((w.place().w - old.w + 120.0).abs() < 8.0, "{:?}", w.place());
+    let bottom = (w.place().center().0, old.y + old.h);
+    w.drag(bottom, (bottom.0, bottom.1 + 90.0));
+    let high = w.place();
+    assert!((high.h - old.h - 90.0).abs() < 8.0, "{high:?}");
+    w.drag((high.x + 60.0, high.y), (high.x + 100.0, high.y + 50.0));
+    let moved = w.place();
+    assert_eq!((w.selected().id, moved.h), (text, high.h));
+    assert!((moved.x - high.x - 40.0).abs() < 8.0, "{moved:?}");
+
+    // It can also be chosen again.
+    w.key(Modifiers::NONE, Key::Escape);
+    w.key(Modifiers::NONE, Key::Escape);
+    assert!(w.document().selected().is_empty());
+    w.shot("empty_text_box");
+    w.click_at(moved.center());
+    assert_eq!(w.selected().id, text);
+    // What is moved to the back can no longer be reached there, and the other way around.
+    w.click("To the back");
+    w.key(Modifiers::NONE, Key::Escape);
+    w.click_at(moved.center());
+    assert_eq!(w.selected().id, below);
+}
+
+#[test]
+fn handles_show_that_they_can_be_pulled() {
+    let mut w = Window::with_new("handles");
+    w.press("New slide");
+    w.press("Shape");
+    w.click("Rounded rectangle");
+    let place = w.place();
+    let corner = w.at((place.x + place.w, place.y + place.h));
+    let top = w.at((place.center().0, place.y)) - vec2(0.0, 26.0);
+    // Filled with the color of the frame while the mouse is there, and white otherwise.
+    let away = pos2(corner.x + 150.0, corner.y + 60.0);
+    let pencil = [0xC2, 0x33, 0x22];
+    assert_eq!(w.color(away, corner), [255, 255, 255]);
+    assert_eq!(w.color(corner, corner), pencil);
+    assert_eq!(w.color(away, top), [255, 255, 255]);
+    let color = w.color(top, top);
+    w.shot("turn");
+    // The sign for turning has its middle open.
+    assert_eq!(color, pencil);
+    assert_eq!(w.harness.output().platform_output.cursor_icon, CursorIcon::None);
+    w.shot("turn");
+    w.harness.hover_at(corner);
+    w.harness.run_steps(2);
+    assert_eq!(w.harness.output().platform_output.cursor_icon, CursorIcon::ResizeNwSe);
+    w.shot("handle");
+}
+
+#[test]
+fn looks_are_copied_to_other_text() {
+    let mut w = Window::with_new("looks");
+    w.press("New slide");
+    let add = |w: &mut Window, text: &str, y: f64| {
+        w.document().add_text();
+        w.document().insert(text);
+        w.document().stop_typing();
+        let id = w.selected().id;
+        w.document().edit(|deck, slide| {
+            deck.set_frame(slide, id, Frame { x: 100.0, y, w: 500.0, h: 40.0, ..Frame::default() });
+        });
+        id
+    };
+    let ids = [("colorful", 60.0), ("one two", 180.0), ("three", 300.0)].map(|(text, y)| add(&mut w, text, y));
+    w.document().select(Some(ids[0]));
+    w.document().change_letters(LetterChange::Bold(true));
+    w.document().change_letters(LetterChange::Size(40.0));
+    w.harness.run_steps(2);
+    let look = |w: &mut Window, id: u32| {
+        let words = w.document().scene().shape(id).unwrap().words.clone().unwrap();
+        let pieces = words.paragraphs[0].pieces.iter();
+        pieces.map(|p| (p.text.clone(), p.style.bold, p.style.size)).collect::<Vec<_>>()
+    };
+
+    // With the brush, across some letters.
+    w.click("Copy the look");
+    let place = w.document().scene().place(ids[1]).unwrap();
+    let y = place.center().1;
+    let mouse = w.at((place.x + 30.0, y));
+    w.harness.hover_at(mouse);
+    w.shot("brush");
+    w.drag((place.x + 4.0, y), (place.x + 40.0, y));
+    let looks = look(&mut w, ids[1]);
+    assert_eq!(looks.len(), 2, "{looks:?}");
+    assert_eq!((looks[0].1, looks[0].2, looks[1].1, looks[1].2), (true, 40.0, false, 24.0));
+
+    // It only works once. A click is for the whole text.
+    assert_eq!(look(&mut w, ids[2]), [("three".to_owned(), false, 24.0)]);
+    w.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::C);
+    w.click("Copy the look");
+    let place = w.document().scene().place(ids[2]).unwrap();
+    w.click_at((place.x + 20.0, place.center().1));
+    assert_eq!(look(&mut w, ids[2]), [("three".to_owned(), true, 40.0)]);
+    assert_eq!(w.document().selected(), [ids[2]]);
+
+    // The same with keys, for the rest of the second text.
+    w.document().select(Some(ids[1]));
+    w.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
+    assert_eq!(look(&mut w, ids[1]), [("one two".to_owned(), true, 40.0)]);
+    w.key(Modifiers::COMMAND, Key::Z);
+    assert_eq!(look(&mut w, ids[1]).len(), 2);
+}
+
+#[test]
+fn links_open_while_presenting() {
+    let mut w = Window::with_new("links");
+    w.press("New slide");
+    w.press("Text");
+    w.write("our site");
+    w.key(Modifiers::CTRL | Modifiers::SHIFT, Key::ArrowLeft);
+    w.key(Modifiers::COMMAND, Key::K);
+    w.write("example.com");
+    w.shot("link");
+    w.key(Modifiers::NONE, Key::Enter);
+    let pieces = w.selected().words.unwrap().paragraphs[0].pieces.clone();
+    let links: Vec<_> = pieces.iter().map(|p| (p.text.as_str(), p.style.link.as_deref())).collect();
+    assert_eq!(links, [("our ", None), ("site", Some("https://example.com"))]);
+    // The letters stay selected, and typing goes on in the text.
+    assert_eq!(w.document().selected_text().as_deref(), Some("site"));
+    w.key(Modifiers::NONE, Key::Escape);
+    w.shot("linked");
+
+    let target = quickslides::edit::Target { shape: w.selected().id, cell: None };
+    let laid = w.document().laid(target);
+    let place = w.place();
+    let end = (place.x + 7.2 + laid.unwrap().layout.width - 8.0, place.center().1);
+    let slide = w.document().slide();
+    w.key(Modifiers::SHIFT, Key::F5);
+    w.settle();
+    // The slide fills the window from side to side.
+    let scale = SIZE.x / 960.0;
+    let top = (SIZE.y - 540.0 * scale) / 2.0;
+    let at = pos2(end.0 as f32 * scale, top + end.1 as f32 * scale);
+    let opened = |w: &mut Window| {
+        let commands = &w.harness.output().platform_output.commands;
+        commands.iter().any(|c| matches!(c, OutputCommand::OpenUrl(url) if url.url == "https://example.com"))
+    };
+    w.harness.hover_at(at);
+    w.harness.run_steps(2);
+    w.shot("show_link");
+    assert_eq!(w.harness.output().platform_output.cursor_icon, CursorIcon::PointingHand);
+    w.button(at, true, Modifiers::NONE);
+    w.button(at, false, Modifiers::NONE);
+    assert!(opened(&mut w));
+    w.shot("show_link");
+    w.key(Modifiers::NONE, Key::Escape);
+    assert_eq!(w.document().slide(), slide);
+
+    // The link can be taken away again with the cursor anywhere in it.
+    w.click_at((end.0 - 4.0, end.1));
+    w.click_at((end.0 - 4.0, end.1));
+    w.key(Modifiers::COMMAND, Key::K);
+    w.press("Remove link");
+    let pieces = w.selected().words.unwrap().paragraphs[0].pieces.clone();
+    assert!(pieces.iter().all(|p| p.style.link.is_none() && !p.style.underline));
 }

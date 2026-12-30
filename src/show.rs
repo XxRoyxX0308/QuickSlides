@@ -1,13 +1,15 @@
 //! Presents the slides on the whole screen.
 
+use crate::canvas::Links;
 use crate::deck::Deck;
 use crate::export;
 use crate::lang::Text;
 use crate::pictures::{Pictures, Place};
+use crate::render;
 use crate::theme;
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, Key, Modifiers, PointerButton, Rect, Sense, ViewportCommand,
-    pos2, vec2,
+    self, Align2, Color32, CursorIcon, Key, Modifiers, OpenUrl, PointerButton, Rect, Sense,
+    Vec2, ViewportCommand, pos2, vec2,
 };
 
 /// Seconds until the mouse disappears.
@@ -21,6 +23,8 @@ pub struct Show {
     is_black: bool,
     /// Digits of a slide to go to with Enter.
     number: String,
+    /// The links on the slide that is shown, and its place in the presentation.
+    links: Option<(usize, Links)>,
 }
 
 impl Show {
@@ -33,7 +37,7 @@ impl Show {
             slides.sort_unstable();
         }
         let at = slides.iter().position(|s| *s >= slide).unwrap_or(0);
-        Show { slides, at, is_black: false, number: String::new() }
+        Show { slides, at, is_black: false, number: String::new(), links: None }
     }
 
     /// The slide that is shown. `None` at the end.
@@ -51,8 +55,16 @@ impl Show {
     ) -> bool {
         let is_running = self.keys(ui);
         let area = ui.max_rect();
+        let shape = (deck.size.0 / deck.size.1) as f32;
+        let width = area.width().min(area.height() * shape);
+        let frame = Rect::from_center_size(area.center(), vec2(width, width / shape));
         let response = ui.interact(area, egui::Id::unique("show"), Sense::click());
-        if response.clicked_by(PointerButton::Primary) {
+        // Where the mouse is, or was when it was clicked just now.
+        let at = response.interact_pointer_pos().or(response.hover_pos());
+        let link = at.and_then(|at| self.link(deck, (at - frame.min) / (width / deck.size.0 as f32)));
+        if let Some(address) = link.as_ref().filter(|_| response.clicked_by(PointerButton::Primary)) {
+            ui.ctx().open_url(OpenUrl::new_tab(address));
+        } else if response.clicked_by(PointerButton::Primary) {
             if self.slide().is_none() {
                 return self.end(ui);
             }
@@ -66,9 +78,6 @@ impl Show {
         }
 
         ui.painter().rect_filled(area, 0, Color32::BLACK);
-        let shape = (deck.size.0 / deck.size.1) as f32;
-        let width = area.width().min(area.height() * shape);
-        let frame = Rect::from_center_size(area.center(), vec2(width, width / shape));
         let pixels = (width * ui.pixels_per_point()).round() as u32;
         // The slides before and after this one are made ready, so that nobody has to wait.
         let near = [self.at, self.at + 1, self.at.wrapping_sub(1)];
@@ -94,10 +103,26 @@ impl Show {
         if still > POINTER_TIME {
             ui.ctx().set_cursor_icon(CursorIcon::None);
         } else {
+            if link.is_some() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
             let left = std::time::Duration::from_secs_f32(POINTER_TIME - still + 0.1);
             ui.ctx().request_repaint_after(left);
         }
         true
+    }
+
+    /// The address that a point of the slide leads to, if a browser or mail program can open it.
+    fn link(&mut self, deck: &Deck, at: Vec2) -> Option<String> {
+        let slide = self.slide().filter(|_| !self.is_black)?;
+        if self.links.as_ref().is_none_or(|known| known.0 != slide) {
+            self.links = Some((slide, render::links(&deck.scene(slide))));
+        }
+        let address = self.links.as_ref()?.1.at(at.x, at.y)?;
+        // Anything else could be a program in a file from somebody else.
+        let start = address.to_ascii_lowercase();
+        let is_safe = ["https://", "http://", "mailto:"].iter().any(|kind| start.starts_with(kind));
+        is_safe.then(|| address.to_owned())
     }
 
     fn end(&self, ui: &egui::Ui) -> bool {

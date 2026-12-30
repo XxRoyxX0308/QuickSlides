@@ -6,8 +6,9 @@ description = "A simple editor for PowerPoint and other presentations"
 license = "MIT"
 
 [dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
 cfb = "0.17.0"
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
 egui-phosphor = "0.15.0"
 flate2 = "1.1.11"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }

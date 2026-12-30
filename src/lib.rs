@@ -16,12 +16,14 @@
 //! - `app`: the window, made of the slides at the left (`strip`), the slide itself (`stage`, with
 //!   `handles`), the panel at the right (`inspector`), and `show` for presenting
 //! - `document`: what is open right now, and everything the window can do with it
+//! - `clipboard`: what other programs have copied
 //! - `pictures`: slides as pictures for the window, drawn in the background
 //! - `lang`, `theme`, `icon`, `store`: words, colors, the icon, and what is remembered
 
 pub mod app;
 pub mod blank;
 pub mod canvas;
+pub mod clipboard;
 pub mod chart;
 pub mod colors;
 pub mod convert;

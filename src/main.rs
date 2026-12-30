@@ -11,6 +11,8 @@ fn main() -> eframe::Result {
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([1040.0, 620.0])
             .with_icon(quickslides::app::icon(64)),
+        // The app does this by itself, as it can also paste files.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     // Windows passes the file here when somebody chooses "Open with".

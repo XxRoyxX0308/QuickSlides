@@ -738,7 +738,11 @@ impl<'a, 'b> Text<'a, 'b> {
     }
 
     fn runs(&self, e: &Element, chain: &[&'a Element], link: Option<&str>, runs: &mut Vec<Run>) {
-        let letters = self.letters(chain);
+        let mut letters = self.letters(chain);
+        if link.is_some() {
+            // Links look like the styles say, even if they say nothing.
+            letters.underline = letters.underline.or(Some(false));
+        }
         for node in &e.children {
             let child = match node {
                 Node::Text(text) => {

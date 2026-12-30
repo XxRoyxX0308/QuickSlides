@@ -5,9 +5,11 @@ mod common;
 
 use common::{frame, new_deck, picture, reopen};
 use quickslides::blank::{self, DESIGNS};
+use quickslides::canvas::{Area, Canvas, Letters, Paint};
 use quickslides::colors::Color;
 use quickslides::deck::{Deck, History};
 use quickslides::edit::{LineChange, Order, Target};
+use quickslides::images::Image;
 use quickslides::render;
 use quickslides::scene::{Body, Frame};
 use quickslides::style::{Fill, Tip};
@@ -15,6 +17,8 @@ use quickslides::text::Spot;
 use quickslides::typing::{self, LetterChange, List, ParagraphChange};
 use quickslides::words::{Align, Anchor, Fit};
 use quickslides::xml::{Element, build};
+use std::sync::Arc;
+use tiny_skia::Transform;
 
 fn keep(deck: &Deck, name: &str) {
     if let Some(folder) = std::env::var_os("QUICKSLIDES_FILES") {
@@ -548,4 +552,195 @@ fn saving_changes_nothing_else() {
     let changed: Vec<&str> =
         before.package.names().filter(|n| before.package.bytes(n) != after.package.bytes(n)).collect();
     assert_eq!(changed, [before.part(1)]);
+}
+
+/// Takes note of the areas that are filled with a color.
+struct Fills(Color, Vec<tiny_skia::Rect>);
+
+impl Canvas for Fills {
+    fn fill(&mut self, path: &tiny_skia::Path, paint: &Paint, _: tiny_skia::FillRule, _: Transform) {
+        if *paint == Paint::Solid(self.0) {
+            self.1.push(path.bounds());
+        }
+    }
+    fn stroke(&mut self, _: &tiny_skia::Path, _: &Paint, _: &tiny_skia::Stroke, _: Transform) {}
+    fn image(&mut self, _: &Arc<Image>, _: Area, _: Transform) {}
+    fn letters(&mut self, _: &Letters, _: Transform) {}
+    fn clip(&mut self, _: &tiny_skia::Path, _: tiny_skia::FillRule, _: Transform) {}
+    fn unclip(&mut self) {}
+}
+
+#[test]
+fn lines_and_highlights_are_the_same_for_all_letters() {
+    // The areas in a color, as their distance from the baseline of one line, and their height.
+    let fills = |text: &str, change: &dyn Fn(&mut Element), color: Color| {
+        let mut deck = new_deck();
+        let id = deck.add_text(0, frame(50.0, 50.0, 800.0, 40.0), 24.0);
+        write(&mut deck, 0, shape(id), text);
+        deck.change_text(0, shape(id), change);
+        let mut fills = Fills(color, Vec::new());
+        render::draw(&deck.package, &deck.scene(0), &mut fills, Transform::identity());
+        fills.1
+    };
+    let yellow = Color::rgb(255, 255, 0);
+    let marked = |body: &mut Element| {
+        typing::change_letters(body, None, &LetterChange::Color(RED));
+        typing::change_letters(body, None, &LetterChange::Underline(true));
+        typing::change_letters(body, None, &LetterChange::Highlight(Some(yellow)));
+    };
+    let mixed = "Latin \u{4E2D}\u{6587} \u{3042} Latin";
+    for color in [RED, yellow] {
+        let [both] = fills(mixed, &marked, color)[..] else { panic!("one bar goes across all letters") };
+        let heights = ["Latin", "\u{4E2D}\u{6587}"].map(|text| {
+            let [own] = fills(text, &marked, color)[..] else { panic!("one bar") };
+            own.height()
+        });
+        assert!(heights.iter().all(|height| (height - both.height()).abs() < 0.01), "{heights:?} {both:?}");
+    }
+    // Larger letters in between lower the line for their neighbors, and make all highlights higher.
+    let larger = |body: &mut Element| {
+        marked(body);
+        let range = Some((Spot::new(0, 6), Spot::new(0, 12)));
+        typing::change_letters(body, range, &LetterChange::Size(48.0));
+        typing::change_letters(body, Some((Spot::new(0, 13), Spot::new(0, 16))), &LetterChange::Highlight(None));
+    };
+    let lines = fills(mixed, &larger, RED);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let highlights = fills(mixed, &larger, yellow);
+    let [first, second] = highlights[..] else { panic!("{highlights:?}") };
+    assert_eq!((first.top(), first.bottom()), (second.top(), second.bottom()));
+}
+
+#[test]
+fn links_look_like_the_file_says() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(50.0, 50.0, 800.0, 40.0), 24.0);
+    let part = deck.part(0).to_owned();
+    let rel = deck.package.relate_outside(&part, "hyperlink", "https://example.com/");
+    assert_eq!(deck.package.relate_outside(&part, "hyperlink", "https://example.com/"), rel);
+    let plain = format!(r#"<a:hlinkClick r:id="{rel}"/>"#);
+    let mut kept = build(&plain);
+    typing::keep_color(&mut kept);
+    let red = typing::solid_fill(RED);
+    let styles = [
+        // Links from PowerPoint, which look like the design says.
+        build("<a:rPr/>").add(build(&plain)),
+        // Links with a look of their own.
+        build("<a:rPr/>").add(red.clone()).add(build(&plain)),
+        build(r#"<a:rPr u="sng"/>"#).add(red.clone()).add(build(&plain)),
+        build(r#"<a:rPr u="none"/>"#).add(build(&plain)),
+        build("<a:rPr/>").add(red).add(kept.clone()),
+        build(r#"<a:rPr u="none"/>"#).add(kept),
+    ];
+    deck.change_text(0, shape(id), |body| {
+        body.remove("a:p");
+        let mut paragraph = Element::new("a:p");
+        for style in styles {
+            paragraph.push(Element::new("a:r").add(style).add(Element::new("a:t").with_text("x")));
+            paragraph.push(Element::new("a:r").add(Element::new("a:t").with_text(" ")));
+        }
+        body.push(paragraph);
+    });
+    let scene = reopen(&deck).scene(0);
+    let pieces = &scene.shape(id).unwrap().words.as_ref().unwrap().paragraphs[0].pieces;
+    let (ink, blue) = (pieces[1].style.color, pieces[0].style.color);
+    assert!(ink != blue);
+    let looks: Vec<_> =
+        pieces.iter().filter(|p| p.style.link.is_some()).map(|p| (p.style.color, p.style.underline)).collect();
+    assert_eq!(looks, [(blue, true), (RED, false), (RED, true), (blue, false), (RED, true), (ink, false)]);
+    keep(&deck, "links");
+}
+
+#[test]
+fn letters_become_links() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(50.0, 50.0, 800.0, 40.0), 24.0);
+    write(&mut deck, 0, shape(id), "see here now");
+    let part = deck.part(0).to_owned();
+    let rel = deck.package.relate_outside(&part, "hyperlink", "https://example.com/?a=1&b=2");
+    let here = Some((Spot::new(0, 4), Spot::new(0, 8)));
+    let change = |deck: &mut Deck, change: LetterChange| {
+        deck.change_text(0, shape(id), |body| typing::change_letters(body, here, &change)).unwrap();
+    };
+    change(&mut deck, LetterChange::Link(Some(rel.clone())));
+    let pieces = |deck: &Deck| {
+        let scene = reopen(deck).scene(0);
+        scene.shape(id).unwrap().words.as_ref().unwrap().paragraphs[0].pieces.clone()
+    };
+    let linked = pieces(&deck);
+    assert_eq!(linked[1].text, "here");
+    assert_eq!(linked[1].style.link.as_deref(), Some("https://example.com/?a=1&b=2"));
+    assert!(linked[1].style.underline && linked[1].style.color != linked[0].style.color);
+
+    // The place can be found on the slide, also where things are turned.
+    for turn in [0.0, 90.0] {
+        deck.set_frame(0, id, Frame { turn, ..frame(50.0, 200.0, 800.0, 40.0) });
+        let scene = deck.scene(0);
+        let links = render::links(&scene);
+        let place = scene.place(id).unwrap();
+        let all = (0..=80).map(|i| {
+            let along = i as f64 / 80.0 * place.w - place.w / 2.0;
+            let (x, y) = place.center();
+            if turn == 0.0 { (x + along, y) } else { (x, y + along) }
+        });
+        let hits: Vec<bool> = all.map(|(x, y)| links.at(x as f32, y as f32).is_some()).collect();
+        assert!(!hits[0] && !hits[80] && hits.contains(&true), "{turn}: {hits:?}");
+    }
+
+    // Other colors stay in other programs, too, and typing goes on behind the link without it.
+    change(&mut deck, LetterChange::Color(RED));
+    assert_eq!(pieces(&deck)[1].style.color, RED);
+    assert!(deck.root(0).find("hlinkClr").is_some());
+    deck.change_text(0, shape(id), |body| typing::insert(body, Spot::new(0, 8), "!"));
+    let after = &pieces(&deck)[2];
+    assert_eq!((after.text.as_str(), after.style.link.is_none(), after.style.underline), ("!", true, false));
+    keep(&deck, "letters_link");
+    change(&mut deck, LetterChange::Link(None));
+    assert!(pieces(&deck).iter().all(|p| p.style.link.is_none() && !p.style.underline));
+}
+
+#[test]
+fn the_look_of_letters_can_be_copied() {
+    let mut deck = new_deck();
+    let ids = [100.0, 300.0].map(|y| deck.add_text(0, frame(50.0, y, 800.0, 40.0), 24.0));
+    ids.iter().for_each(|id| write(&mut deck, 0, shape(*id), "one two"));
+    let style = |deck: &Deck, id: u32, piece: usize| {
+        let scene = deck.scene(0);
+        scene.shape(id).unwrap().words.as_ref().unwrap().paragraphs[0].pieces[piece].style.clone()
+    };
+    for change in [
+        LetterChange::Bold(true),
+        LetterChange::Size(40.0),
+        LetterChange::Color(RED),
+        LetterChange::Highlight(Some(Color::WHITE)),
+        LetterChange::Font("Consolas".to_owned()),
+    ] {
+        deck.change_text(0, shape(ids[0]), |body| typing::change_letters(body, None, &change));
+    }
+    let (look, before) = (style(&deck, ids[0], 0), style(&deck, ids[1], 0));
+    let change = LetterChange::Look(Box::new(look.clone()));
+    let range = Some((Spot::new(0, 4), Spot::new(0, 7)));
+    deck.change_text(0, shape(ids[1]), |body| typing::change_letters(body, range, &change));
+    let deck = reopen(&deck);
+    assert_eq!((style(&deck, ids[1], 0), style(&deck, ids[1], 1)), (before, look));
+    keep(&deck, "looks");
+}
+
+#[test]
+fn text_boxes_can_have_any_size() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(100.0, 100.0, 400.0, 40.0), 24.0);
+    write(&mut deck, 0, shape(id), "Some words that need more than one line in a narrow box");
+    let place = |deck: &Deck| deck.scene(0).place(id).unwrap();
+    let old = place(&deck);
+    // No smaller than the text, but as large as anybody likes.
+    deck.resize(0, id, Frame { h: 10.0, ..old });
+    assert!(about(place(&deck).h, old.h));
+    deck.resize(0, id, Frame { w: 150.0, ..old });
+    let narrow = place(&deck);
+    assert!(about(narrow.w, 150.0) && narrow.h > old.h + 20.0, "{narrow:?}");
+    deck.resize(0, id, Frame { w: 300.0, h: 260.0, ..old });
+    let deck = reopen(&deck);
+    assert!(about(place(&deck).w, 300.0) && about(place(&deck).h, 260.0), "{:?}", place(&deck));
+    keep(&deck, "size");
 }

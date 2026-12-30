@@ -1,6 +1,7 @@
 //! The main window: puts the parts together and carries out what the user asks for.
 
 use crate::blank::{self, DESIGNS};
+use crate::clipboard::{self, Copied, Wish};
 use crate::document::Document;
 use crate::edit::{Clip, Target};
 use crate::export::{self, Format};
@@ -18,6 +19,7 @@ use crate::strip::{self, Strip};
 use crate::text::Spot;
 use crate::theme::{self, named, named_with};
 use crate::typing::{self, LetterChange};
+use crate::words::Style;
 use crate::{handles, render, shapes};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, Event, Key, Layout, Modifiers, Rect, RichText,
@@ -97,6 +99,10 @@ pub struct QuickSlides {
     show: Option<Show>,
     /// Copied things, and the text that stands for them outside of this window.
     clip: Option<(Clip, String)>,
+    /// Files that were copied in the Explorer and are about to be pasted.
+    copied_files: Vec<PathBuf>,
+    /// The copied look of text.
+    look: Option<Style>,
     dialog: Dialog,
     toast: Option<Toast>,
     is_file_dialog_open: bool,
@@ -123,6 +129,8 @@ impl QuickSlides {
             inspector: Inspector::default(),
             show: None,
             clip: None,
+            copied_files: Vec::new(),
+            look: None,
             dialog: Dialog::None,
             toast: None,
             is_file_dialog_open: false,
@@ -454,6 +462,23 @@ impl QuickSlides {
         }
     }
 
+    /// Puts something on the slide that another program has copied.
+    fn paste_copied(&mut self, copied: Copied) {
+        match copied {
+            Copied::Text(text) => self.paste(&text),
+            Copied::Picture(picture) => self.paste_picture(&picture),
+            Copied::Files(files) => {
+                files.iter().for_each(|file| self.add_picture_file(Purpose::Add, file, None));
+            }
+        }
+    }
+
+    /// Remembers the look of the text at the cursor or in what is selected.
+    fn copy_look(&mut self) {
+        let look = self.document.as_ref().and_then(Document::look);
+        self.look = look.map(|(_, style, _)| style).or(self.look.take());
+    }
+
     fn clipboard(&mut self, ui: &egui::Ui) {
         let events = ui.input(|i| i.events.clone());
         for event in events {
@@ -464,6 +489,9 @@ impl QuickSlides {
                 Event::PasteImage(picture) => self.paste_picture(&picture),
                 _ => {}
             }
+        }
+        for file in std::mem::take(&mut self.copied_files) {
+            self.add_picture_file(Purpose::Add, &file, None);
         }
     }
 
@@ -614,18 +642,30 @@ impl QuickSlides {
         if pressed(CTRL, Key::E) {
             self.open_export();
         }
-        if pressed(Modifiers::NONE, Key::F5) {
-            self.present(true);
-        }
+        // Shift comes first, as the key alone counts with Shift, too.
         if pressed(Modifiers::SHIFT, Key::F5) {
             self.present(false);
+        }
+        if pressed(Modifiers::NONE, Key::F5) {
+            self.present(true);
         }
         // Text boxes have their own undo and clipboard.
         if ui.ctx().text_edit_focused() {
             return;
         }
         self.clipboard(ui);
+        if pressed(SHIFT, Key::C) {
+            self.copy_look();
+        }
         let Some(document) = &mut self.document else { return };
+        if pressed(SHIFT, Key::V)
+            && let Some(look) = &self.look
+        {
+            document.change_letters(LetterChange::Look(Box::new(look.clone())));
+        }
+        if pressed(CTRL, Key::K) {
+            self.inspector.opens_link = document.has_text();
+        }
         if pressed(SHIFT, Key::Z) || pressed(CTRL, Key::Y) {
             document.redo();
         }
@@ -971,9 +1011,13 @@ impl QuickSlides {
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let t = self.text();
         let Some(document) = &mut self.document else { return };
-        match self.inspector.show(ui, document, t) {
+        match self.inspector.show(ui, document, t, self.stage.brush.is_some()) {
             Some(Request::ReplacePicture(id)) => self.pick_picture(Purpose::Replace(id)),
-            None => {}
+            Some(Request::CopyLook) if self.stage.brush.take().is_none() => {
+                self.copy_look();
+                self.stage.brush = self.look.clone().map(Box::new);
+            }
+            Some(Request::CopyLook) | None => {}
         }
     }
 
@@ -991,7 +1035,7 @@ impl QuickSlides {
                 }
                 stage::Action::Cut => self.cut(),
                 stage::Action::Copy => self.copy(),
-                stage::Action::Paste => self.ctx.send_viewport_cmd(ViewportCommand::RequestPaste),
+                stage::Action::Paste => clipboard::read().into_iter().for_each(|c| self.paste_copied(c)),
                 stage::Action::PickPicture(id) => self.pick_picture(Purpose::Fill(id)),
             }
         }
@@ -1231,6 +1275,36 @@ impl QuickSlides {
 impl eframe::App for QuickSlides {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
+    }
+
+    /// Turns keys into what they do with the clipboard. This could happen before they get here, but
+    /// not with files.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.copied_files.clear();
+        let events = std::mem::take(&mut input.events).into_iter();
+        let events = events.filter_map(|event| match clipboard::wish(&event) {
+            None => Some(event),
+            Some(Wish::Cut) => Some(Event::Cut),
+            Some(Wish::Copy) => Some(Event::Copy),
+            Some(Wish::Paste) => match clipboard::read()? {
+                Copied::Text(text) => Some(Event::Paste(text.replace("\r\n", "\n"))),
+                Copied::Picture(picture) => Some(Event::PasteImage(picture.into())),
+                Copied::Files(files) => {
+                    self.copied_files = files;
+                    None
+                }
+            },
+        });
+        input.events = events.collect();
+    }
+
+    /// Opens links with the program that Windows has for them.
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        output.platform_output.commands.retain(|command| {
+            let egui::OutputCommand::OpenUrl(link) = command else { return true };
+            let _ = opener::open(&link.url);
+            false
+        });
     }
 }
 

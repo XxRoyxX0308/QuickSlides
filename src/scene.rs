@@ -231,6 +231,8 @@ pub struct Shape {
     pub text_turn: f64,
     /// What a placeholder is for, such as `title` or `body`.
     pub placeholder: Option<String>,
+    /// Made for text alone, and not a shape that text was typed into.
+    pub is_text_box: bool,
 }
 
 impl Shape {
@@ -245,6 +247,13 @@ impl Shape {
     pub fn is_empty_placeholder(&self) -> bool {
         self.placeholder.is_some()
             && matches!(self.body, Body::Shape)
+            && self.words.as_ref().is_none_or(Words::is_empty)
+    }
+
+    /// A text box without any text, which cannot be seen.
+    pub fn is_empty_text_box(&self) -> bool {
+        self.is_text_box
+            && (self.fill == Fill::None && self.line.is_none())
             && self.words.as_ref().is_none_or(Words::is_empty)
     }
 
@@ -486,6 +495,10 @@ impl<'a> Reader<'a> {
             text_area: [0.0, 0.0, frame.w, frame.h],
             text_turn: 0.0,
             placeholder: ph.map(|ph| self.placeholder_kind(ph, &bases)),
+            is_text_box: e
+                .elements()
+                .find_map(|about| about.child("p:cNvSpPr"))
+                .is_some_and(|e| e.flag("txBox") == Some(true)),
         };
         match e.local() {
             "grpSp" => {

@@ -1,6 +1,6 @@
 //! Draws a slide, on whatever kind of canvas.
 
-use crate::canvas::{Area, Canvas, Paint};
+use crate::canvas::{Area, Canvas, Links, Paint};
 use crate::colors::Color;
 use crate::images;
 use crate::package::Package;
@@ -30,7 +30,8 @@ pub fn picture(package: &Package, scene: &Scene, width: u32) -> Pixmap {
     picture_with(package, scene, width, None)
 }
 
-/// The same, with prompts in all empty placeholders except the one with the id.
+/// The same while editing: with a frame around empty text boxes, and with prompts in all empty
+/// placeholders except the one with the id.
 pub fn picture_with(
     package: &Package,
     scene: &Scene,
@@ -41,16 +42,11 @@ pub fn picture_with(
     let mut raster = Raster::new(width, (scene.height * scale).round() as u32);
     raster.pixels.fill(tiny_skia::Color::WHITE);
     let at = Transform::from_scale(scale as f32, scale as f32);
-    draw(package, scene, &mut raster, at);
-    if let Some((prompts, except)) = prompts {
-        for shape in scene.shapes.iter().filter(|s| s.is_empty_placeholder() && !s.is_fixed) {
-            draw_prompt(shape, prompts, Some(shape.id) == except, scale as f32, &mut raster, at);
-        }
-    }
+    Painter { package, canvas: &mut raster, prompts, scale: scale as f32 }.slide(scene, at);
     raster.pixels
 }
 
-fn draw_prompt(shape: &Shape, prompts: Prompts, is_quiet: bool, scale: f32, raster: &mut Raster, at: Transform) {
+fn draw_prompt(shape: &Shape, prompts: Prompts, is_quiet: bool, scale: f32, canvas: &mut dyn Canvas, at: Transform) {
     let inside = at.pre_concat(shape.frame.transform());
     let area = Area { x: 0.0, y: 0.0, w: shape.frame.w as f32, h: shape.frame.h as f32 };
     let ink = shape.words.as_ref().and_then(|w| w.paragraphs.first()).map(|p| p.end.color);
@@ -59,8 +55,9 @@ fn draw_prompt(shape: &Shape, prompts: Prompts, is_quiet: bool, scale: f32, rast
         // As thin on a large screen as on a small one.
         let dash = StrokeDash::new(vec![5.0 / scale, 4.0 / scale], 0.0);
         let stroke = Stroke { width: 1.0 / scale, dash, ..Stroke::default() };
-        raster.stroke(&path, &Paint::Solid(ink), &stroke, inside);
+        canvas.stroke(&path, &Paint::Solid(ink), &stroke, inside);
     }
+    let is_quiet = is_quiet || shape.placeholder.is_none();
     let Some(words) = shape.words.as_ref().filter(|_| !is_quiet) else { return };
     let text = match shape.placeholder.as_deref() {
         Some("title" | "ctrTitle") => prompts.title,
@@ -74,29 +71,47 @@ fn draw_prompt(shape: &Shape, prompts: Prompts, is_quiet: bool, scale: f32, rast
         paragraph.pieces = vec![Piece { text: text.to_owned(), style }];
         paragraph.bullet_color = Some(ink);
     }
-    lay_out(&words, shape.text_area).draw(raster, at.pre_concat(text_transform(shape)));
+    lay_out(&words, shape.text_area).draw(canvas, at.pre_concat(text_transform(shape)));
 }
 
 /// Draws a slide in points. Empty placeholders stay invisible.
 pub fn draw(package: &Package, scene: &Scene, canvas: &mut dyn Canvas, at: Transform) {
-    let mut painter = Painter { package, canvas };
-    let paper = Area { x: 0.0, y: 0.0, w: scene.width as f32, h: scene.height as f32 };
-    if let Some(path) = paper.path() {
-        painter.canvas.fill(&path, &Paint::Solid(Color::WHITE), FillRule::Winding, at);
-        painter.fill(&path, &scene.background, Tone::Normal, paper, at);
-    }
-    for shape in &scene.shapes {
-        painter.shape(shape, at);
-    }
+    Painter { package, canvas, prompts: None, scale: 1.0 }.slide(scene, at);
 }
 
 struct Painter<'a> {
     package: &'a Package,
     canvas: &'a mut dyn Canvas,
+    /// While editing: what empty placeholders say, and the one that says nothing.
+    prompts: Option<(Prompts, Option<u32>)>,
+    /// Pixels per point.
+    scale: f32,
 }
 
 impl Painter<'_> {
+    fn slide(&mut self, scene: &Scene, at: Transform) {
+        let paper = Area { x: 0.0, y: 0.0, w: scene.width as f32, h: scene.height as f32 };
+        if let Some(path) = paper.path() {
+            self.canvas.fill(&path, &Paint::Solid(Color::WHITE), FillRule::Winding, at);
+            self.fill(&path, &scene.background, Tone::Normal, paper, at);
+        }
+        for shape in &scene.shapes {
+            self.shape(shape, at);
+        }
+    }
+
     fn shape(&mut self, shape: &Shape, at: Transform) {
+        self.content(shape, at);
+        // Right here, so that whatever lies on top of an empty place covers its prompt.
+        if let Some((prompts, except)) = self.prompts
+            && !shape.is_fixed
+            && (shape.is_empty_placeholder() || shape.is_empty_text_box())
+        {
+            draw_prompt(shape, prompts, Some(shape.id) == except, self.scale, self.canvas, at);
+        }
+    }
+
+    fn content(&mut self, shape: &Shape, at: Transform) {
         if shape.is_empty_placeholder() && shape.fill == Fill::None && shape.line.is_none() {
             return;
         }
@@ -399,6 +414,36 @@ pub fn for_each_words(scene: &Scene, visit: &mut dyn FnMut(&Words)) {
         }
     }
     search(&scene.shapes, visit);
+}
+
+/// Where the links in the texts of a slide are, in points.
+pub fn links(scene: &Scene) -> Links {
+    fn search(shapes: &[Shape], at: Transform, links: &mut Links) {
+        let has_link = |words: &Words| {
+            words.paragraphs.iter().any(|p| p.pieces.iter().any(|piece| piece.style.link.is_some()))
+        };
+        for shape in shapes {
+            if let Some(words) = shape.words.as_ref().filter(|words| has_link(words)) {
+                lay_out(words, shape.text_area).draw(links, at.pre_concat(text_transform(shape)));
+            }
+            if let Body::Table(table) = &shape.body {
+                let grid = TableGrid::new(table, shape.frame.w);
+                let at = at.pre_concat(shape.frame.upright());
+                for (y, row) in table.rows.iter().enumerate() {
+                    let cells = row.cells.iter().enumerate();
+                    for (x, cell) in cells.filter(|(_, c)| !c.is_covered && has_link(&c.words)) {
+                        let area = grid.area(x, y, cell.span);
+                        let layout = TextLayout::new(&cell.words, area.w as f64, area.h as f64);
+                        layout.draw(links, at.pre_translate(area.x, area.y));
+                    }
+                }
+            }
+            search(shape.children(), at.pre_concat(shape.frame.transform()), links);
+        }
+    }
+    let mut links = Links::default();
+    search(&scene.shapes, Transform::identity(), &mut links);
+    links
 }
 
 /// Sets the text of a shape. The area is left, top, right and bottom.

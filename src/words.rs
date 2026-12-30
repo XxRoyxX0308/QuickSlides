@@ -355,11 +355,13 @@ impl<'a> Texts<'a, '_> {
         };
         let link = own.and_then(|e| e.child("a:hlinkClick"));
         let link = link.and_then(|e| look.rel(e.attr("r:id")?)).filter(|rel| rel.is_outside);
-        // Links have a color of their own, unless they say that they want the one of the text.
+        // What the file says about the letters of a link counts. Only links without a look of their
+        // own get the one that the design has for links.
         let keeps_color = own
             .and_then(|e| e.child("a:hlinkClick")?.find("hlinkClr")?.attr("val"))
             .is_some_and(|value| value == "tx");
-        let color = link.filter(|_| !keeps_color).and_then(|_| look.palette.named("hlink"));
+        let has_color = own.is_some_and(|e| look.fill_in(e).is_some());
+        let color = link.filter(|_| !keeps_color && !has_color).and_then(|_| look.palette.named("hlink"));
         let color = color
             .or_else(|| color_in(&shape))
             .or(self.styles.color)
@@ -393,7 +395,11 @@ impl<'a> Texts<'a, '_> {
             size: size.clamp(1.0, 4000.0),
             bold: flag("b", self.styles.bold),
             italic: flag("i", self.styles.italic),
-            underline: link.is_some() || attr("u").is_some_and(|u| u != "none"),
+            underline: match own.and_then(|e| e.attr("u")) {
+                // PowerPoint underlines its links, also in other colors.
+                None if link.is_some() && (keeps_color || !has_color) => true,
+                _ => attr("u").is_some_and(|u| u != "none"),
+            },
             strike: attr("strike").is_some_and(|s| s != "noStrike"),
             color,
             highlight: own

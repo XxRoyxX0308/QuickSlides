@@ -303,8 +303,13 @@ impl Package {
         self.add_rel(part, kind, &relative(part, target), false)
     }
 
-    /// Refers to an address on the internet.
+    /// Refers to an address on the internet, and returns the new id or the one that it has already.
     pub fn relate_outside(&mut self, part: &str, kind: &str, address: &str) -> String {
+        let word = kind.rsplit('/').next().unwrap_or(kind);
+        let known = |rel: &Rel| rel.kind == word && rel.target == address && rel.is_outside;
+        if let Some(rel) = self.rels(part).into_iter().find(known) {
+            return rel.id;
+        }
         self.add_rel(part, kind, address, true)
     }
 

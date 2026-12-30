@@ -20,6 +20,18 @@ use tiny_skia::Transform;
 /// How far a copy lies from the original, in points.
 const COPY_MOVED: f64 = 14.0;
 
+/// What people type as an address, in a way that a browser understands.
+fn web_address(text: &str) -> Option<String> {
+    let text = text.trim().replace(' ', "%20");
+    let is_whole = text.contains("://") || text.starts_with("mailto:") || text.starts_with("tel:");
+    match text.as_str() {
+        "" => None,
+        _ if is_whole => Some(text),
+        _ if text.contains('@') && !text.contains('/') => Some(format!("mailto:{text}")),
+        _ => Some(format!("https://{text}")),
+    }
+}
+
 /// Text that is being edited.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Typing {
@@ -360,6 +372,11 @@ impl Document {
         if let Some(clip) = self.copy() {
             self.paste(&clip);
         }
+    }
+
+    /// Gives the thing with this id another size, as one of a row of changes.
+    pub fn resize(&mut self, id: u32, frame: Frame) {
+        self.change(|deck, slide| deck.resize(slide, id, frame));
     }
 
     pub fn nudge(&mut self, dx: f64, dy: f64) {
@@ -825,6 +842,8 @@ impl Document {
                 LetterChange::Color(color) => style.color = color,
                 LetterChange::Highlight(color) => style.highlight = color,
                 LetterChange::Font(name) => style.latin = Some(name),
+                LetterChange::Look(look) => style = Style { link: style.link, ..*look },
+                LetterChange::Link(_) => {}
             }
         }
         let mut words = words.clone();
@@ -855,6 +874,70 @@ impl Document {
             typing.next.retain(|known| std::mem::discriminant(known) != kind);
             typing.next.push(change);
         }
+    }
+
+    /// Gives a whole text the look of other letters, and selects the thing it is in.
+    pub fn set_look(&mut self, target: Target, look: Box<Style>) {
+        self.select(Some(target.shape));
+        let change = LetterChange::Look(look);
+        self.edit(|deck, slide| {
+            deck.change_text(slide, target, |body| typing::change_letters(body, None, &change));
+        });
+    }
+
+    /// Lets the selected letters lead to an address, or no longer. Without a selection this is about
+    /// the link around the cursor, about the address itself as new text, or about all text in the
+    /// selected things.
+    pub fn set_link(&mut self, address: Option<&str>) {
+        let address = address.and_then(web_address);
+        self.finish_change();
+        let places: Vec<(Target, Spot, Spot)> = match self.typing.clone() {
+            None => {
+                let end = |target: Target| self.words(target).map(end_of);
+                self.targets().into_iter().filter_map(|t| Some((t, Spot::default(), end(t)?))).collect()
+            }
+            Some(typing) => {
+                let (mut from, mut to) = typing.range();
+                if from == to {
+                    if let Some((start, end)) = self.link_around(typing.target, from) {
+                        (from.at, to.at) = (start, end);
+                    } else if let Some(address) = &address {
+                        self.insert(address.strip_prefix("mailto:").unwrap_or(address));
+                        to = self.typing.as_ref().map_or(from, |t| t.cursor);
+                    }
+                }
+                vec![(typing.target, from, to)]
+            }
+        };
+        self.change(|deck, slide| {
+            let part = deck.part(slide).to_owned();
+            let rel = address.map(|address| deck.package.relate_outside(&part, "hyperlink", &address));
+            let change = LetterChange::Link(rel);
+            for (target, from, to) in places.into_iter().filter(|(_, from, to)| from < to) {
+                let range = Some((from, to));
+                deck.change_text(slide, target, |body| typing::change_letters(body, range, &change));
+            }
+        });
+        self.finish_change();
+    }
+
+    /// Where the link at a place in a paragraph starts and ends.
+    fn link_around(&self, target: Target, spot: Spot) -> Option<(usize, usize)> {
+        let paragraph = self.words(target)?.paragraphs.get(spot.paragraph)?;
+        let mut links: Vec<(usize, usize, &str)> = Vec::new();
+        let mut start = 0;
+        for piece in &paragraph.pieces {
+            let end = start + piece.text.len();
+            if let Some(link) = &piece.style.link {
+                // One link can have several looks.
+                match links.last_mut().filter(|last| last.1 == start && last.2 == link) {
+                    Some(last) => last.1 = end,
+                    None => links.push((start, end, link)),
+                }
+            }
+            start = end;
+        }
+        links.into_iter().find(|link| (link.0..=link.1).contains(&spot.at)).map(|link| (link.0, link.1))
     }
 
     pub fn change_paragraphs(&mut self, change: ParagraphChange) {

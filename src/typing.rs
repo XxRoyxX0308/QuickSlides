@@ -3,7 +3,7 @@
 
 use crate::colors::Color;
 use crate::text::Spot;
-use crate::words::{Align, piece_text};
+use crate::words::{Align, Caps, Style, piece_text};
 use crate::xml::{Element, Node};
 
 /// What the format allows inside `a:rPr` and `a:pPr`, in this order.
@@ -33,6 +33,10 @@ pub enum LetterChange {
     /// `None` takes it away.
     Highlight(Option<Color>),
     Font(String),
+    /// Everything about how other letters look.
+    Look(Box<Style>),
+    /// The id of an address that the slide refers to. `None` takes the link away.
+    Link(Option<String>),
 }
 
 /// Something to change about whole paragraphs.
@@ -151,7 +155,7 @@ impl Parts {
             // Typing at the end of a link does not make it longer.
             let goes_on = after.and_then(|p| p.at(&["a:rPr", "a:hlinkClick"])).is_some();
             if !goes_on {
-                style.remove("a:hlinkClick");
+                apply(style, &LetterChange::Link(None));
             }
         }
         let end = || {
@@ -353,7 +357,7 @@ pub fn change_letters(body: &mut Element, range: Option<(Spot, Spot)>, change: &
                 apply(piece.need("a:rPr", &["a:rPr", "a:pPr", "a:t"]), change);
             }
         }
-        if range.is_none() || is_empty {
+        if (range.is_none() || is_empty) && !matches!(change, LetterChange::Link(_)) {
             let end = parts.end.get_or_insert_with(|| Element::new("a:endParaRPr"));
             apply(end, change);
         }
@@ -374,6 +378,7 @@ fn apply(style: &mut Element, change: &LetterChange) {
         LetterChange::Color(color) => {
             style.remove_any(&FILLS);
             style.put(solid_fill(*color), &RUN_ORDER);
+            style.child_mut("a:hlinkClick").into_iter().for_each(keep_color);
         }
         LetterChange::Highlight(color) => {
             style.remove("a:highlight");
@@ -389,6 +394,59 @@ fn apply(style: &mut Element, change: &LetterChange) {
                 style.put(Element::new(kind).with("typeface", name), &RUN_ORDER);
             }
         }
+        LetterChange::Look(look) => {
+            for change in [
+                LetterChange::Bold(look.bold),
+                LetterChange::Italic(look.italic),
+                LetterChange::Underline(look.underline),
+                LetterChange::Strike(look.strike),
+                LetterChange::Size(look.size),
+                LetterChange::Color(look.color),
+                LetterChange::Highlight(look.highlight),
+            ] {
+                apply(style, &change);
+            }
+            for (kind, font) in [("a:latin", &look.latin), ("a:ea", &look.asian)] {
+                style.remove(kind);
+                if let Some(name) = font {
+                    style.put(Element::new(kind).with("typeface", name), &RUN_ORDER);
+                }
+            }
+            style.set("baseline", (look.shift * 100_000.0).round() as i64);
+            style.set("spc", (look.spacing * 100.0).round() as i64);
+            style.set("cap", match look.caps {
+                Caps::None => "none",
+                Caps::Small => "small",
+                Caps::All => "all",
+            });
+        }
+        LetterChange::Link(None) => {
+            // The line below it belongs to the link.
+            if style.child("a:hlinkClick").is_some() {
+                style.remove("a:hlinkClick");
+                style.unset("u");
+            }
+        }
+        LetterChange::Link(Some(id)) => {
+            let mut link = Element::new("a:hlinkClick").with("r:id", id);
+            if style.elements().any(|e| FILLS.contains(&e.name.as_str())) {
+                keep_color(&mut link);
+            }
+            style.put(link, &RUN_ORDER);
+            style.set("u", "sng");
+        }
+    }
+}
+
+/// Tells PowerPoint to leave a link in the color of its letters. It would show it in the color that
+/// the design has for links otherwise.
+pub fn keep_color(link: &mut Element) {
+    if link.find("hlinkClr").is_none() {
+        let color = Element::new("ahyp:hlinkClr")
+            .with("xmlns:ahyp", "http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor")
+            .with("val", "tx");
+        let more = Element::new("a:ext").with("uri", "{A12FA001-AC4F-418D-AE19-62706E023703}").add(color);
+        link.need("a:extLst", &["a:snd", "a:extLst"]).push(more);
     }
 }
 

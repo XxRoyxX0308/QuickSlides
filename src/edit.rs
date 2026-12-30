@@ -29,6 +29,11 @@ const CELL_ORDER: [&str; 12] = [
     "a:solidFill", "a:gradFill", "a:blipFill", "a:pattFill",
 ];
 
+/// What `a:bodyPr` contains. There is only one of the three kinds of fitting.
+const FIT_ORDER: [&str; 7] = [
+    "a:prstTxWarp", "a:noAutofit", "a:normAutofit", "a:spAutoFit", "a:scene3d", "a:sp3d", "a:extLst",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
     Front,
@@ -167,6 +172,43 @@ impl Deck {
                     xfrm.push(Element::new("a:chOff").with("x", emu(before.x)).with("y", emu(before.y)));
                     xfrm.push(Element::new("a:chExt").with("cx", emu(before.w)).with("cy", emu(before.h)));
                 }
+            }
+        });
+    }
+
+    /// Gives a shape another size. Text boxes are usually as high as their text, but this ends once
+    /// somebody pulls them further.
+    pub fn resize(&mut self, slide: usize, id: u32, frame: Frame) {
+        let scene = self.scene(slide);
+        let (Some(shape), Some(old)) = (scene.shape(id), scene.place(id)) else { return };
+        let is_new = |old: f64, new: f64| (old - new).abs() > 0.1;
+        let words = shape.words.as_ref().filter(|words| words.fit == Fit::Grow);
+        if words.is_some_and(|words| !words.wraps) && is_new(old.w, frame.w) {
+            // Now there is a width at which lines have to break.
+            self.change_body(slide, id, |body| body.set("wrap", "square"));
+        }
+        self.set_frame(slide, id, frame);
+        self.fit_text(slide, id);
+        let fitted = if words.is_some() { self.scene(slide).place(id) } else { None };
+        let is_larger = |fitted: Frame| {
+            is_new(old.h, frame.h) && frame.h > fitted.h + 0.5
+                || is_new(old.w, frame.w) && frame.w > fitted.w + 0.5
+        };
+        if fitted.is_some_and(is_larger) {
+            self.change_body(slide, id, |body| {
+                body.remove("a:spAutoFit");
+                body.put(Element::new("a:noAutofit"), &FIT_ORDER);
+            });
+            self.set_frame(slide, id, frame);
+        }
+    }
+
+    /// Changes how the text of a shape lies in it.
+    fn change_body(&mut self, slide: usize, id: u32, mut change: impl FnMut(&mut Element)) {
+        self.change(slide, id, |e| {
+            let body = e.elements_mut().find(|c| c.local() == "txBody");
+            if let Some(body) = body {
+                change(body.need("a:bodyPr", &["a:bodyPr", "a:lstStyle", "a:p"]));
             }
         });
     }
@@ -369,7 +411,9 @@ impl Deck {
             r#"<p:sp><p:nvSpPr><p:cNvPr id="0" name="Text"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="square" rtlCol="0"><a:spAutoFit/></a:bodyPr><a:lstStyle/><a:p><a:endParaRPr sz="{}"/></a:p></p:txBody></p:sp>"#,
             (size * 100.0) as i64
         ));
-        self.add(slide, shape, frame)
+        let id = self.add(slide, shape, frame);
+        self.fit_text(slide, id);
+        id
     }
 
     /// Adds a shape by the name that PowerPoint has for it.
@@ -723,9 +767,7 @@ impl Deck {
                 if (new_size, new_spacing) == (size, spacing) {
                     return;
                 }
-                self.change(slide, id, |e| {
-                    let body = e.elements_mut().find(|c| c.local() == "txBody");
-                    let Some(body) = body.and_then(|b| b.child_mut("a:bodyPr")) else { return };
+                self.change_body(slide, id, |body| {
                     let mut fit = Element::new("a:normAutofit");
                     if new_size < 1.0 {
                         fit.set("fontScale", (new_size * 100_000.0).round() as i64);
@@ -734,7 +776,7 @@ impl Deck {
                         fit.set("lnSpcReduction", ((1.0 - new_spacing) * 100_000.0).round() as i64);
                     }
                     body.remove_any(&["a:noAutofit", "a:spAutoFit"]);
-                    body.put(fit, &["a:prstTxWarp", "a:normAutofit", "a:scene3d", "a:sp3d", "a:extLst"]);
+                    body.put(fit, &FIT_ORDER);
                 });
             }
         }

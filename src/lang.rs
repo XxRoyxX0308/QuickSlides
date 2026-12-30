@@ -118,6 +118,12 @@ pub struct Text {
     pub level_up: &'static str,
     pub level_down: &'static str,
     pub line_spacing: &'static str,
+    pub copy_look: &'static str,
+    pub copy_look_hint: &'static str,
+    pub link: &'static str,
+    pub address_hint: &'static str,
+    pub apply: &'static str,
+    pub remove_link: &'static str,
 
     // Panel: colors
     pub no_color: &'static str,
@@ -317,6 +323,12 @@ static ENGLISH: Text = Text {
     level_up: "One level up",
     level_down: "One level down",
     line_spacing: "Line spacing",
+    copy_look: "Copy the look",
+    copy_look_hint: "Copy the look of this text. Then drag across other text, or click it once for all of it.\nOr use Ctrl+Shift+C and Ctrl+Shift+V.",
+    link: "Link",
+    address_hint: "Web or mail address",
+    apply: "Apply",
+    remove_link: "Remove link",
 
     no_color: "None",
     design_colors: "Colors of this design",
@@ -489,6 +501,12 @@ static TRADITIONAL_CHINESE: Text = Text {
     level_up: "往上一層",
     level_down: "往下一層",
     line_spacing: "行距",
+    copy_look: "複製格式",
+    copy_look_hint: "複製這段文字的格式，再拖曳選取其他文字來套用，或點一下套用整段文字。\n也可以用 Ctrl+Shift+C 和 Ctrl+Shift+V。",
+    link: "連結",
+    address_hint: "網址或電子郵件",
+    apply: "套用",
+    remove_link: "移除連結",
 
     no_color: "無",
     design_colors: "這個設計的顏色",

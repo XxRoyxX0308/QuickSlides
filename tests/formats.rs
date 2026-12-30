@@ -105,7 +105,11 @@ fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 fn open_document(manifest: &str) -> Vec<u8> {
-    let content = format!("<office:document-content {NAMES}>{CONTENT}</office:document-content>");
+    open_document_with(manifest, CONTENT)
+}
+
+fn open_document_with(manifest: &str, content: &str) -> Vec<u8> {
+    let content = format!("<office:document-content {NAMES}>{content}</office:document-content>");
     let styles = format!("<office:document-styles {NAMES}>{STYLES}</office:document-styles>");
     zip(&[
         ("mimetype", b"application/vnd.oasis.opendocument.presentation"),
@@ -164,6 +168,30 @@ fn open_document_files_become_new_ones() {
 }
 
 /// A drawing as LibreOffice keeps it: a red box in the left half.
+#[test]
+fn links_in_open_documents_keep_their_look() {
+    let link = |inside: &str| format!(r#"<text:a xlink:href="https://example.com/">{inside}</text:a>"#);
+    let red = r##"<style:style style:name="red" style:family="text"><style:text-properties fo:color="#cc0000"
+        style:text-underline-style="solid"/></style:style><text:list-style style:name="L1">"##;
+    let content = CONTENT
+        .replace("<text:p>First</text:p>", &format!("<text:p>{}</text:p>", link("First")))
+        .replace("<text:p>Both</text:p>", &format!(r#"<text:p>{}</text:p>"#, link(r#"<text:span text:style-name="red">Both</text:span>"#)))
+        .replace(r#"<text:list-style style:name="L1">"#, red);
+    let deck = reopen(&open::from_bytes(&open_document_with("", &content)).unwrap().deck);
+    let scene = deck.scene(0);
+    let (_, words) = with_text(&scene.shapes, "First\nBelow");
+    let first = &words.paragraphs[0].pieces[0].style;
+    assert_eq!(first.link.as_deref(), Some("https://example.com/"));
+    assert_eq!((first.color, first.underline), (Color::WHITE, false));
+    let table = scene.shapes.iter().find_map(|s| match &s.body {
+        Body::Table(table) => Some(table),
+        _ => None,
+    });
+    let both = &table.unwrap().rows[0].cells[0].words.paragraphs[0].pieces[0].style;
+    assert!(both.link.is_some() && both.underline);
+    assert_eq!(both.color, Color::rgb(0xCC, 0, 0));
+}
+
 fn drawing() -> Vec<u8> {
     let part = |version: u16, data: &[u8]| {
         [&version.to_le_bytes()[..], &(data.len() as u32).to_le_bytes(), data].concat()

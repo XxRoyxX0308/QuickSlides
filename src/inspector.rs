@@ -33,15 +33,27 @@ const LABEL: f32 = 92.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Request {
     ReplacePicture(u32),
+    /// Take the look of the text for the next one that is clicked, or give it up again.
+    CopyLook,
 }
 
 #[derive(Default)]
 pub struct Inspector {
     font_filter: String,
+    /// The address that is being typed.
+    address: String,
+    /// Set to open the field for the address.
+    pub opens_link: bool,
 }
 
 impl Inspector {
-    pub fn show(&mut self, ui: &mut egui::Ui, document: &mut Document, t: &'static Text) -> Option<Request> {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        document: &mut Document,
+        t: &'static Text,
+        has_look: bool,
+    ) -> Option<Request> {
         let mut request = None;
         if !document.has_slide() {
             return None;
@@ -59,21 +71,24 @@ impl Inspector {
                 heading(ui, &t.several.replace("{count}", &count.to_string()));
             }
             note(ui, document, t);
-            if document.has_text() {
-                self.text(ui, document, t);
+            if document.has_text() && self.text(ui, document, t, has_look) {
+                request = Some(Request::CopyLook);
             }
             table(ui, document, t);
             look(ui, document, t);
-            request = picture(ui, document, t);
+            request = picture(ui, document, t).or(request);
             place(ui, document, t);
         });
+        self.opens_link = false;
         request
     }
 
     // ---- Text ----
 
-    fn text(&mut self, ui: &mut egui::Ui, document: &mut Document, t: &'static Text) {
-        let Some((paragraph, style, words)) = document.look() else { return };
+    /// Returns whether the button for copying the look was clicked.
+    fn text(&mut self, ui: &mut egui::Ui, document: &mut Document, t: &'static Text, has_look: bool) -> bool {
+        let Some((paragraph, style, words)) = document.look() else { return false };
+        let mut copies_look = false;
         heading(ui, t.text);
         let font = style.latin.clone().or(style.asian.clone()).unwrap_or_default();
         self.font(ui, document, &font, t);
@@ -130,6 +145,10 @@ impl Inspector {
                     document.change_letters(change);
                 }
             }
+            ui.add_space(8.0);
+            self.link(ui, document, style.link.as_deref(), t);
+            let brush = toggle(ui, has_look, icon::PAINT_BRUSH);
+            copies_look = theme::named_with(brush, t.copy_look, t.copy_look_hint).clicked();
         });
 
         ui.horizontal(|ui| {
@@ -195,6 +214,50 @@ impl Inspector {
             }
         });
         gap(ui);
+        copies_look
+    }
+
+    /// A button with a field for the address that the letters lead to.
+    fn link(&mut self, ui: &mut egui::Ui, document: &mut Document, current: Option<&str>, t: &'static Text) {
+        let button = toggle(ui, current.is_some(), icon::LINK);
+        let button = theme::named_with(button, t.link, &format!("{}  (Ctrl+K)", t.link));
+        if self.opens_link {
+            egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&button));
+        }
+        let is_new = self.opens_link || button.clicked();
+        if is_new {
+            self.address = current.unwrap_or_default().to_owned();
+        }
+        let popup = egui::Popup::menu(&button)
+            .width(WIDTH - 40.0)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        popup.show(|ui| {
+            // Menus leave no room around the words of their buttons.
+            ui.spacing_mut().button_padding = vec2(12.0, 5.0);
+            let field = TextEdit::singleline(&mut self.address)
+                .hint_text(t.address_hint)
+                .margin(egui::Margin::symmetric(8, 6))
+                .desired_width(f32::INFINITY);
+            let field = ui.add(field);
+            // The key ends here, as it would go on to the text otherwise.
+            let enter = |i: &mut egui::InputState| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            let is_done = field.lost_focus() && ui.input_mut(enter);
+            if is_new {
+                field.request_focus();
+            }
+            ui.horizontal(|ui| {
+                let has_address = !self.address.trim().is_empty();
+                let apply = ui.add_enabled_ui(has_address, |ui| theme::primary_button(ui, t.apply)).inner;
+                if has_address && (is_done || apply.clicked()) {
+                    document.set_link(Some(&self.address));
+                    ui.close();
+                }
+                if current.is_some() && ui.button(t.remove_link).clicked() {
+                    document.set_link(None);
+                    ui.close();
+                }
+            });
+        });
     }
 
     fn font(&mut self, ui: &mut egui::Ui, document: &mut Document, current: &str, t: &'static Text) {
@@ -660,10 +723,7 @@ fn place(ui: &mut egui::Ui, document: &mut Document, t: &'static Text) {
             if keeps_shape {
                 new = in_shape(&frame, new);
             }
-            document.change(|deck, slide| {
-                deck.set_frame(slide, id, new);
-                deck.fit_text(slide, id);
-            });
+            document.resize(id, new);
         }
     }
     row(ui, t.order, |ui| {

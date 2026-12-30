@@ -12,7 +12,8 @@ use crate::shapes;
 use crate::style::Fill;
 use crate::text::Step;
 use crate::theme;
-use crate::typing::ParagraphChange;
+use crate::typing::{LetterChange, ParagraphChange};
+use crate::words::Style;
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Event, ImeEvent, Key, Modifiers, PointerButton, Pos2, Rect,
     Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
@@ -29,8 +30,9 @@ pub const SHAPES: [&str; 24] = [
 ];
 
 /// The space around the slide, in pixels.
-const MARGIN: f32 = 34.0;
-const MOUNT: f32 = 12.0;
+const MARGIN: f32 = 24.0;
+/// How far guides go beyond the slide.
+const OVERHANG: f32 = 12.0;
 /// How close the mouse has to be, in pixels.
 const REACH: f32 = 7.0;
 const TURN_REACH: f32 = 26.0;
@@ -109,6 +111,10 @@ pub struct Stage {
     /// The width of the slide in points.
     width: f32,
     drag: Option<Drag>,
+    /// What is under the mouse, or what is being dragged.
+    hot: Hit,
+    /// The look for the next text that is clicked or dragged across.
+    pub brush: Option<Box<Style>>,
     guides: Vec<Guide>,
     wheel: f32,
     last_key: f64,
@@ -123,6 +129,8 @@ impl Default for Stage {
             pan: Vec2::ZERO,
             width: 1.0,
             drag: None,
+            hot: Hit::Nothing,
+            brush: None,
             guides: Vec::new(),
             wheel: 0.0,
             last_key: f64::MIN,
@@ -218,9 +226,14 @@ impl Stage {
         let view = self.view(area, document.scene());
         if is_active {
             self.mouse(ui, &response, document, view, &mut actions);
+        } else {
+            self.hot = Hit::Nothing;
         }
 
         self.paint(ui, document, pictures, t, view);
+        if is_active && (response.contains_pointer() || self.drag.is_some()) {
+            self.paint_pointer(ui);
+        }
         if is_active && ui.memory(|m| m.has_focus(id)) {
             self.tell_input_method(ui, document, view);
         }
@@ -277,8 +290,17 @@ impl Stage {
         if response.drag_started_by(PointerButton::Primary)
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         {
-            let hit = hit(document, view, origin);
-            self.start_drag(document, hit, view.to_slide(origin), modifiers);
+            let point = view.to_slide(origin);
+            if self.brush.is_some() {
+                document.finish_change();
+                if let Some(target) = text_at(document, point, view.reach()) {
+                    document.start_typing(target, Some(point));
+                    self.drag = Some(Drag::Text);
+                }
+            } else {
+                self.hot = hit(document, view, origin);
+                self.start_drag(document, self.hot, point, modifiers);
+            }
         }
         if let Some(at) = response.interact_pointer_pos()
             && response.dragged_by(PointerButton::Primary)
@@ -291,8 +313,21 @@ impl Stage {
         if response.drag_stopped() && self.drag.take().is_some() {
             self.guides.clear();
             document.finish_change();
+            if document.typing().is_some_and(|t| t.is_selecting())
+                && let Some(look) = self.brush.take()
+            {
+                document.change_letters(LetterChange::Look(look));
+                document.finish_change();
+            }
         }
         if response.clicked()
+            && let Some(at) = response.interact_pointer_pos()
+            && let Some(look) = self.brush.take()
+        {
+            if let Some(target) = text_at(document, view.to_slide(at), view.reach()) {
+                document.set_look(target, look);
+            }
+        } else if response.clicked()
             && let Some(at) = response.interact_pointer_pos()
         {
             let hit = hit(document, view, at);
@@ -325,11 +360,37 @@ impl Stage {
                 _ => {}
             }
         }
-        if let Some(at) = response.hover_pos()
-            && self.drag.is_none()
-        {
-            ui.ctx().set_cursor_icon(cursor(document, hit(document, view, at)));
+        if self.drag.is_none() {
+            self.hot = response.hover_pos().map_or(Hit::Nothing, |at| hit(document, view, at));
         }
+        if self.brush.is_some() {
+            let at = response.hover_pos().map(|at| view.to_slide(at));
+            if at.is_some_and(|at| text_at(document, at, view.reach()).is_some()) {
+                ui.ctx().set_cursor_icon(CursorIcon::Text);
+            }
+        } else if response.hovered() || self.drag.is_some() {
+            ui.ctx().set_cursor_icon(cursor(document, self.hot));
+        }
+    }
+
+    /// Signs that go with the mouse pointer, or take its place, as systems have none for this.
+    fn paint_pointer(&self, ui: &egui::Ui) {
+        let (symbol, moved) = match self.hot {
+            _ if self.brush.is_some() => (icon::PAINT_BRUSH, vec2(15.0, 13.0)),
+            Hit::Turn => (icon::ARROW_CLOCKWISE, Vec2::ZERO),
+            _ => return,
+        };
+        let Some(at) = ui.input(|i| i.pointer.latest_pos()) else { return };
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("pointer"));
+        let painter = ui.ctx().layer_painter(layer);
+        let write = |moved: Vec2, color| {
+            painter.text(at + moved, Align2::CENTER_CENTER, symbol, theme::regular(23.0), color);
+        };
+        // White around it keeps it visible on every color.
+        for step in 0..8 {
+            write(moved + Vec2::angled(step as f32 * std::f32::consts::FRAC_PI_4) * 1.5, Color32::WHITE);
+        }
+        write(moved, theme::INK);
     }
 
     fn start_drag(&mut self, document: &mut Document, hit: Hit, from: Point, modifiers: Modifiers) {
@@ -407,10 +468,7 @@ impl Stage {
                 }
                 // Pictures keep their shape, and everything else does so with Shift.
                 let new = handles::resized(frame, *handle, to, is_whole != modifiers.shift);
-                document.drag(|deck, slide| {
-                    deck.set_frame(slide, *id, new);
-                    deck.fit_text(slide, *id);
-                });
+                document.drag(|deck, slide| deck.resize(slide, *id, new));
             }
             Some(Drag::Turn { id, frame }) => {
                 let new = handles::turned(frame, to, !modifiers.alt);
@@ -459,6 +517,11 @@ impl Stage {
             {
                 self.guides.clear();
                 document.cancel_change();
+                continue;
+            }
+            if let Event::Key { key: Key::Escape, pressed: true, .. } = event
+                && self.brush.take().is_some()
+            {
                 continue;
             }
             // Typing begins as soon as somebody types, without a double click.
@@ -525,7 +588,6 @@ impl Stage {
             painter.text(area.center(), Align2::CENTER_CENTER, t.no_slides, font, theme::INK_SOFT);
             return;
         }
-        theme::paint_mount(&painter, view.rect.expand(MOUNT), 6);
         let width = (view.rect.width() * ui.pixels_per_point()).round().min(4096.0) as u32;
         let typing = document.typing().filter(|t| t.target.cell.is_none()).map(|t| t.target.shape);
         let prompts = Some((t.prompts, typing));
@@ -544,10 +606,10 @@ impl Stage {
             let stroke = Stroke::new(1.0, theme::PENCIL);
             if guide.is_upright {
                 let x = view.to_screen((guide.at, 0.0)).x;
-                painter.vline(x, view.rect.expand(MOUNT).y_range(), stroke);
+                painter.vline(x, view.rect.expand(OVERHANG).y_range(), stroke);
             } else {
                 let y = view.to_screen((0.0, guide.at)).y;
-                painter.hline(view.rect.expand(MOUNT).x_range(), y, stroke);
+                painter.hline(view.rect.expand(OVERHANG).x_range(), y, stroke);
             }
         }
         self.paint_selection(&painter, document, view);
@@ -587,30 +649,33 @@ impl Stage {
             return;
         }
         let Some((shape, frame)) = single_place(document) else { return };
-        let dot = |at: Pos2, radius: f32| {
-            painter.circle(at, radius, Color32::WHITE, Stroke::new(1.5, theme::PENCIL));
+        // The one under the mouse is filled, to say that it can be pulled.
+        let fill = |hit: Hit, usual: Color32| if self.hot == hit { theme::PENCIL } else { usual };
+        let dot = |at: Pos2, radius: f32, hit: Hit| {
+            painter.circle(at, radius, fill(hit, Color32::WHITE), Stroke::new(1.5, theme::PENCIL));
         };
         if shape.is_line() {
             let (start, end) = handles::line_ends(&frame);
-            dot(view.to_screen(start), 5.5);
-            dot(view.to_screen(end), 5.5);
+            dot(view.to_screen(start), 5.5, Hit::End(false));
+            dot(view.to_screen(end), 5.5, Hit::End(true));
         } else {
             if can_turn(shape) {
                 let top = view.to_screen(handles::handle_place(&frame, (0, -1)));
                 let at = turn_place(view, &frame);
                 painter.line_segment([top, at], Stroke::new(1.0, theme::PENCIL));
-                dot(at, 6.0);
+                dot(at, 6.0, Hit::Turn);
             }
             for handle in shown_handles(&frame, view) {
                 let at = view.to_screen(handles::handle_place(&frame, handle));
                 let square = Rect::from_center_size(at, Vec2::splat(9.0));
-                painter.rect(square, 2, Color32::WHITE, Stroke::new(1.5, theme::PENCIL), StrokeKind::Middle);
+                let fill = fill(Hit::Handle(handle), Color32::WHITE);
+                painter.rect(square, 2, fill, Stroke::new(1.5, theme::PENCIL), StrokeKind::Middle);
             }
         }
-        for at in knob_places(shape, &frame, view) {
+        for (index, at) in knob_places(shape, &frame, view).into_iter().enumerate() {
             let corner = |x, y| at + vec2(x, y) * 6.0;
             let points = vec![corner(0.0, -1.0), corner(1.0, 0.0), corner(0.0, 1.0), corner(-1.0, 0.0)];
-            let fill = Color32::from_rgb(0xFF, 0xD2, 0x4D);
+            let fill = fill(Hit::Knob(index), Color32::from_rgb(0xFF, 0xD2, 0x4D));
             painter.add(egui::Shape::convex_polygon(points, fill, Stroke::new(1.0, theme::INK)));
         }
     }
@@ -665,8 +730,8 @@ fn turn_place(view: View, frame: &Frame) -> Pos2 {
 fn shown_handles(frame: &Frame, view: View) -> impl Iterator<Item = (i8, i8)> {
     let (w, h) = (frame.w as f32 * view.scale, frame.h as f32 * view.scale);
     HANDLES.into_iter().filter(move |(x, y)| match (x, y) {
-        (0, _) => w > 44.0,
-        (_, 0) => h > 44.0,
+        (0, _) => w > 28.0,
+        (_, 0) => h > 28.0,
         _ => true,
     })
 }
@@ -698,8 +763,11 @@ fn hit(document: &Document, view: View, at: Pos2) -> Hit {
             if can_turn(shape) && is_near(turn_place(view, &frame)) {
                 return Hit::Turn;
             }
-            let place = |handle| view.to_screen(handles::handle_place(&frame, handle));
-            if let Some(handle) = shown_handles(&frame, view).find(|h| is_near(place(*h))) {
+            // Several can be within reach, so take the closest one.
+            let place = |handle: &(i8, i8)| view.to_screen(handles::handle_place(&frame, *handle));
+            let far = |handle: &(i8, i8)| place(handle).distance(at);
+            let closest = shown_handles(&frame, view).min_by(|a, b| far(a).total_cmp(&far(b)));
+            if let Some(handle) = closest.filter(|handle| is_near(place(handle))) {
                 return Hit::Handle(handle);
             }
             if let Body::Table(table) = &shape.body
@@ -712,20 +780,19 @@ fn hit(document: &Document, view: View, at: Pos2) -> Hit {
                 }
             }
         }
+        let is_in = |edge: f64| {
+            let (w, h) = (frame.w + 2.0 * edge, frame.h + 2.0 * edge);
+            Frame { x: frame.x - edge, y: frame.y - edge, w, h, ..frame }.contains(point.0, point.1)
+        };
+        let edge = view.reach() * 0.5;
+        // The frame moves the thing, also where something else lies on top of it.
+        if !shape.is_line() && is_in(edge) && !is_in(-edge) {
+            return Hit::Shape(shape.id);
+        }
         if let Some(typing) = document.typing() {
             let is_text = match typing.target.cell {
                 Some(cell) => cell_at(shape, &frame, point) == Some(cell),
-                None => {
-                    let edge = view.reach() * 0.5;
-                    let inner = Frame {
-                        x: frame.x + edge,
-                        y: frame.y + edge,
-                        w: frame.w - 2.0 * edge,
-                        h: frame.h - 2.0 * edge,
-                        ..frame
-                    };
-                    inner.contains(point.0, point.1)
-                }
+                None => is_in(-edge),
             };
             if is_text {
                 return Hit::Text;
@@ -733,6 +800,18 @@ fn hit(document: &Document, view: View, at: Pos2) -> Hit {
         }
     }
     shape_at(document, point, view.reach()).map_or(Hit::Nothing, Hit::Shape)
+}
+
+/// The text at a point, also in things that belong to a group.
+fn text_at(document: &Document, point: Point, reach: f64) -> Option<Target> {
+    let scene = document.scene();
+    let mut id = shape_at(document, point, reach)?;
+    while let Body::Group(shapes) = &scene.shape(id)?.body {
+        id = find(shapes, scene.place(id)?.transform(), point, reach)?.id;
+    }
+    let cell = cell_at(scene.shape(id)?, &scene.place(id)?, point);
+    let target = Target { shape: id, cell };
+    document.words(target).filter(|words| !words.is_empty()).map(|_| target)
 }
 
 /// The thing at a point. Things in a group count as one, unless one of them is selected.
@@ -752,7 +831,8 @@ fn shape_at(document: &Document, point: Point, reach: f64) -> Option<u32> {
 
 fn find(shapes: &[Shape], at: Transform, point: Point, reach: f64) -> Option<&Shape> {
     let usable = || shapes.iter().rev().filter(|s| !s.is_fixed && s.id != 0);
-    // First what can be seen, and then empty frames, so that these do not hide what is behind.
+    // First what can be seen, and then shapes without a fill, so that these do not hide what is
+    // behind. Places for text always count as something that can be seen.
     usable()
         .find(|shape| is_at(shape, at, point, reach, true))
         .or_else(|| usable().find(|shape| is_at(shape, at, point, reach, false)))
@@ -775,7 +855,8 @@ fn is_at(shape: &Shape, at: Transform, point: Point, reach: f64, is_solid: bool)
         Body::Line => is_on_line(),
         Body::Shape if is_solid => {
             let has_words = shape.words.as_ref().is_some_and(|w| !w.is_empty());
-            is_inside && (shape.fill != Fill::None || has_words) || shape.line.is_some() && is_on_line()
+            let is_for_text = has_words || shape.is_text_box || shape.placeholder.is_some();
+            is_inside && (shape.fill != Fill::None || is_for_text) || shape.line.is_some() && is_on_line()
         }
         _ => is_inside,
     }
@@ -801,7 +882,8 @@ fn cursor(document: &Document, hit: Hit) -> CursorIcon {
         Hit::Nothing => CursorIcon::Default,
         Hit::Shape(_) => CursorIcon::Move,
         Hit::Text => CursorIcon::Text,
-        Hit::Turn => CursorIcon::Grab,
+        // This one is painted.
+        Hit::Turn => CursorIcon::None,
         Hit::End(_) | Hit::Knob(_) => CursorIcon::Crosshair,
         Hit::Column(_) => CursorIcon::ResizeHorizontal,
         Hit::Handle((x, y)) => {

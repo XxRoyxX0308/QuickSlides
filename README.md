@@ -26,12 +26,14 @@ other kinds are never touched: their slides go into a new file.
 
 - Write text right on the slide, in tables too, with any input method
 - Font, size, color, highlight, bullets, numbers, line spacing and more
+- Copy the look of text to other text
+- Links in text, which open while you present
 - Add text, shapes, lines, arrows, pictures and tables
 - Move, resize and turn things with the mouse, with snapping, or type the numbers
 - Change the form of shapes with their yellow handles, and crop pictures
 - Add, copy, hide and sort slides, and change their layout and background
 - Copy things from one slide or presentation to another
-- Put pictures on a slide by dropping or pasting them
+- Paste text and pictures from other programs, or drop pictures on a slide
 - Start with one of six designs
 - Write notes, and present on the whole screen
 - Export as PDF, in which text can be selected, or as pictures
@@ -51,6 +53,10 @@ other kinds are never touched: their slides go into a new file.
 | Change everything else | Use the panel on the right |
 | Go to the next cell of a table | `Tab` |
 | Bold, italic, underlined | `Ctrl+B`, `Ctrl+I`, `Ctrl+U` |
+| Give other text the same look | Click the brush, then drag across the other text, or click it once for all of it |
+| The same with keys | `Ctrl+Shift+C`, then `Ctrl+Shift+V` |
+| Turn text into a link | Select it, and press `Ctrl+K` |
+| Paste text, pictures and picture files | `Ctrl+V` |
 | Copy what is selected, or the slide | `Ctrl+D` |
 | Group, ungroup | `Ctrl+G`, `Ctrl+Shift+G` |
 | Add a slide | `Ctrl+M` |
@@ -62,9 +68,9 @@ other kinds are never touched: their slides go into a new file.
 | Export | `Ctrl+E` |
 | Present from the start, or from this slide | `F5`, `Shift+F5` |
 
-While presenting, click or press `Space` to go on and `Backspace` to go back. Type
-a number and press `Enter` to jump to that slide. `B` makes the screen black, and
-`Esc` ends it.
+While presenting, click or press `Space` to go on and `Backspace` to go back. A
+click on a link opens it. Type a number and press `Enter` to jump to that slide.
+`B` makes the screen black, and `Esc` ends it.
 
 ## What it cannot do
 
@@ -132,6 +138,7 @@ the slides are drawn from there. This is why nothing gets lost.
 | `app.rs` | The window |
 | `strip.rs`, `stage.rs`, `inspector.rs` | The list of slides, the slide, and the panel on the right |
 | `handles.rs` | Resizing, turning and snapping |
+| `clipboard.rs` | What other programs have copied |
 | `pictures.rs` | Slides as pictures for the window |
 | `show.rs` | Presenting |
 | `lang.rs` | All interface text, in every language |

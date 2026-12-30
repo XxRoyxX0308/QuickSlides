@@ -9,6 +9,7 @@ use crate::package::Package;
 use crate::scene::Frame;
 use crate::shapes::{ANGLE, EMU};
 use crate::style::Tip;
+use crate::typing;
 use crate::words::{Align, Anchor, Gap};
 use crate::xml::{Element, build};
 
@@ -783,7 +784,13 @@ impl Writer<'_> {
             let mut letters = write_letters("a:rPr", &run.letters);
             if let Some(address) = &run.link {
                 let rel = self.package.relate_outside(&self.part, "hyperlink", address);
-                letters.push(Element::new("a:hlinkClick").with("r:id", rel));
+                let mut link = Element::new("a:hlinkClick").with("r:id", rel);
+                // Only links that say nothing get the look that the design has for links.
+                if run.letters.ink.is_some() || run.letters.underline.is_some() {
+                    typing::keep_color(&mut link);
+                    letters.set("u", if run.letters.underline == Some(true) { "sng" } else { "none" });
+                }
+                letters.push(link);
             }
             if let Some(kind) = run.field {
                 let id = "{6E1F2C55-9E2A-4E0B-9F5B-0D6C3E3F7A11}";
