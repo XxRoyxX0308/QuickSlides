@@ -54,6 +54,7 @@ impl Deck {
         }
         let mut deck = Deck { package, main, size, slides: Vec::new() };
         deck.find_slides();
+        crate::canva::take_back(&mut deck);
         crate::google::take_back(&mut deck);
         deck.make_ids_unique();
         Ok(deck)
@@ -62,7 +63,9 @@ impl Deck {
     /// The presentation as a file.
     pub fn write(&self) -> Result<Vec<u8>, String> {
         let mut deck = self.clone();
+        let versions = crate::canva::versions(self);
         crate::google::prepare(&mut deck);
+        crate::canva::add(&mut deck, versions);
         deck.package.write()
     }
 

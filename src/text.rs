@@ -61,6 +61,8 @@ pub struct TextLayout {
     /// The size of the lines together.
     pub width: f64,
     pub height: f64,
+    /// Whether letters such as `Yo` are closer together.
+    pub kerning: bool,
     direction: Direction,
     /// The size of the area for the text.
     area: (f64, f64),
@@ -86,8 +88,14 @@ struct Block {
     dot: Option<(f32, f32, f32, Color)>,
     line: Gap,
     maker: Maker,
+    /// See [`TextLayout::spaces`].
+    spaces: Vec<(Range<usize>, f32)>,
+    /// How wide a line can be.
+    room: Option<f32>,
     /// For [`canva_baseline`].
-    middle: f32,
+    reach: (f32, f32),
+    /// How much lower the text of a box from Canva is than its lines say.
+    down: f32,
 }
 
 /// The text as it is drawn. It can differ from what was typed, such as in capitals.
@@ -206,10 +214,23 @@ pub fn has_font(name: &str) -> bool {
     with_tools(|tools| find_font(&mut tools.fonts.collection, name).is_some())
 }
 
-/// How wide a text is in one line, with the spaces at its end.
-pub fn width(text: &str, style: &Style) -> f64 {
-    with_tools(|tools| set_line(tools, text, style, 1.0, Maker::PowerPoint).full_width() as f64)
+/// How wide a text is in one line, with the spaces at its end. Kerning moves some letters closer
+/// together, such as `Yo`.
+pub fn width(text: &str, style: &Style, kerning: bool) -> f64 {
+    let rules = Rules { kerning, ..USUAL };
+    with_tools(|tools| set_line(tools, text, style, 1.0, rules).full_width() as f64)
 }
+
+/// How text is set.
+#[derive(Clone, Copy)]
+struct Rules {
+    maker: Maker,
+    kerning: bool,
+    /// The text is in traditional Chinese, although its styles do not say so.
+    is_traditional: bool,
+}
+
+const USUAL: Rules = Rules { maker: Maker::PowerPoint, kerning: true, is_traditional: false };
 
 /// Whether a font has a sign for a letter. Fonts that are not on this computer have none.
 pub fn has_letter(font: &str, letter: char) -> bool {
@@ -278,6 +299,9 @@ struct Setting {
     families: Vec<FontFamilyName<'static>>,
     weight: FontWeight,
     width: FontWidth,
+    features: &'static str,
+    /// Some fonts have other signs for each language, such as commas in the middle of their place.
+    language: Option<String>,
     size: f32,
     shift: f32,
 }
@@ -289,7 +313,7 @@ const NOTO: [(&str, &str); 4] = [
     ("", "Noto Sans TC"),
 ];
 
-fn setting(fonts: &mut Collection, style: &Style, scale: f64, maker: Maker) -> Setting {
+fn setting(fonts: &mut Collection, style: &Style, scale: f64, rules: Rules) -> Setting {
     let mut families = Vec::new();
     let (mut weight, mut width) = (None, None);
     let named = |name: String| FontFamilyName::Named(name.into());
@@ -319,7 +343,7 @@ fn setting(fonts: &mut Collection, style: &Style, scale: f64, maker: Maker) -> S
         _ => None,
     };
     let language = style.language.as_deref().unwrap_or_default();
-    let noto = match maker {
+    let noto = match rules.maker {
         Maker::PowerPoint => None,
         Maker::Google => NOTO.iter().find(|(start, _)| language.starts_with(start)).map(|(_, name)| *name),
         // This one for every language.
@@ -338,6 +362,8 @@ fn setting(fonts: &mut Collection, style: &Style, scale: f64, maker: Maker) -> S
             _ => FontWeight::NORMAL,
         },
         width: width.unwrap_or(FontWidth::NORMAL),
+        features: if rules.kerning { "" } else { "'kern' 0" },
+        language: if rules.is_traditional { Some("zh-TW".to_owned()) } else { style.language.clone() },
         size: size.max(0.5) as f32,
         shift: (style.size * scale * style.shift) as f32,
     }
@@ -354,8 +380,9 @@ fn properties(setting: &Setting, style: &Style, line: LineHeight, scale: f64) ->
         StyleProperty::FontSize(setting.size),
         StyleProperty::FontWeight(setting.weight),
         StyleProperty::FontWidth(setting.width),
+        StyleProperty::FontFeatures(setting.features.into()),
         StyleProperty::FontStyle(if style.italic { FontStyle::Italic } else { FontStyle::Normal }),
-        StyleProperty::Locale(style.language.as_deref().and_then(|l| Language::parse(l).ok())),
+        StyleProperty::Locale(setting.language.as_deref().and_then(|l| Language::parse(l).ok())),
         StyleProperty::Brush(ink),
         StyleProperty::Underline(style.underline),
         StyleProperty::Strikethrough(style.strike),
@@ -388,11 +415,22 @@ fn canva_line(points: f64) -> f64 {
     (points / PIXEL + 0.02).floor() * PIXEL
 }
 
-/// Where the first baseline is in Canva, below the top of a text box in its files. This was measured,
-/// and fits to about a pixel. The middle is how far the letters of the font reach above and below
-/// the baseline on average, as a share of their size.
-fn canva_baseline(line: f32, size: f32, middle: f32) -> f32 {
-    line * 0.748 + size * (middle - 0.292) - 1.3
+/// Where the baseline is in Canva, below the top of a line. The letters are in the middle of the
+/// line, as in browsers, which have only whole pixels for this. The reach is how far the letters of
+/// the font go above and below the baseline, as shares of their size.
+pub fn canva_baseline(line: f32, size: f32, reach: (f32, f32)) -> f32 {
+    let pixels = |points: f32| points / PIXEL as f32;
+    let (above, below) = (pixels(reach.0 * size), pixels(reach.1 * size));
+    // If the lower part has lost something, it gets a pixel of the upper one.
+    let borrowed = if below.round() < below { 1.0 } else { 0.0 };
+    let (above, below) = (above.round() - borrowed, below.round() + borrowed);
+    (above + ((pixels(line) + 0.02 - above - below) / 2.0).floor()) * PIXEL as f32
+}
+
+/// How far the text is below the top of its box in files from Canva, which depends on the first line
+/// of the box. This was measured, and fits to less than a pixel.
+fn canva_down(line: f32, size: f32) -> f32 {
+    line * 0.25 - size * 0.3
 }
 
 /// The bullet that browsers draw next to a list, and Canva with them: a circle, for letters that
@@ -409,7 +447,7 @@ fn canva_dot(ascent: f32) -> (f32, f32, f32) {
 /// The places where Canva draws two signs closer together, as browsers do: Chinese brackets, commas
 /// and full stops leave half of their room empty, and two of them in a row need only one such gap.
 /// Returns the bytes of the first sign of each pair.
-pub fn squeezed(text: &str) -> Vec<Range<usize>> {
+fn squeezed(text: &str) -> Vec<Range<usize>> {
     const OPEN: &str = "\u{3008}\u{300A}\u{300C}\u{300E}\u{3010}\u{3014}\u{3016}\u{FF08}\u{FF3B}\u{FF5B}";
     const CLOSE: &str = "\u{3009}\u{300B}\u{300D}\u{300F}\u{3011}\u{3015}\u{3017}\u{FF09}\u{FF3D}\u{FF5D}\
         \u{3001}\u{3002}\u{FF0C}\u{FF0E}\u{FF1A}\u{FF1B}";
@@ -451,7 +489,21 @@ impl TextLayout {
         let column = ((inner.0 - gaps) / words.columns as f64).max(1.0);
 
         let mut text = with_tools(|tools| {
-            let set = |tools: &mut Tools, width| set_blocks(tools, words, width);
+            let set = |tools: &mut Tools, width| {
+                let rules = Rules { maker: words.maker, kerning: words.maker != Maker::Canva, ..USUAL };
+                let text = set_blocks(tools, words, width, rules);
+                // Canva has some texts with kerning and most without. It does not say so in its files,
+                // but its boxes are as high as their lines.
+                let is_higher = |text: &TextLayout| {
+                    let line = text.blocks.iter().filter_map(|b| b.fixed).fold(f32::INFINITY, f32::min);
+                    text.height > inner.1 + line as f64 / 2.0
+                };
+                if rules.kerning || !is_higher(&text) {
+                    return text;
+                }
+                let other = set_blocks(tools, words, width, Rules { kerning: true, ..rules });
+                if is_higher(&other) { text } else { other }
+            };
             if words.wraps && !words.is_centered {
                 return set(tools, Some(column));
             }
@@ -467,7 +519,10 @@ impl TextLayout {
                 _ => 0.0,
             };
             let shift = ((inner.0 - widest) * share) as f32;
-            text.blocks.iter_mut().for_each(|block| block.x += shift);
+            for block in &mut text.blocks {
+                block.x += shift;
+                block.room = None;
+            }
             text
         });
         if words.columns > 1 {
@@ -543,6 +598,31 @@ impl TextLayout {
                 (self.origin.1 + own as f64, block.line_height(&line) as f64)
             })
         })
+    }
+
+    /// The letters of a paragraph that have another space behind them than their style says.
+    pub fn spaces(&self, paragraph: usize) -> &[(Range<usize>, f32)] {
+        let block = self.blocks.get(paragraph).filter(|block| block.text.places.is_empty());
+        block.map_or(&[], |block| &block.spaces)
+    }
+
+    /// Where the lines of a paragraph end, and how much room is free next to each of them. Has nothing
+    /// if its letters do not stand for themselves, or if there is no room that it has to fit into.
+    pub fn ends(&self, paragraph: usize) -> Vec<(usize, f64)> {
+        let block = self.blocks.get(paragraph).filter(|block| block.text.places.is_empty());
+        let Some((block, room)) = block.and_then(|block| Some((block, block.room?))) else { return Vec::new() };
+        let lines = block.layout.lines().map(|line| {
+            let metrics = line.metrics();
+            let own = metrics.advance - metrics.hanging_advance - end_spaces(&line, &block.text.text);
+            (line.text_range().end, (room - metrics.indent - own) as f64)
+        });
+        lines.collect()
+    }
+
+    /// Where the lines of all paragraphs end.
+    pub fn breaks(&self) -> Vec<Vec<usize>> {
+        let ends = |block: &Block| block.layout.lines().map(|line| line.text_range().end).collect();
+        self.blocks.iter().map(ends).collect()
     }
 
     pub fn draw(&self, canvas: &mut dyn Canvas, at: Transform) {
@@ -769,8 +849,8 @@ impl Block {
                 return metrics.block_min_coord + size * GOOGLE_BASELINE - metrics.baseline;
             }
             (Maker::Canva, Gap::Points(line)) => {
-                let baseline = canva_baseline(line as f32, size, self.middle);
-                return metrics.block_min_coord + baseline - metrics.baseline;
+                let baseline = canva_baseline(line as f32, size, self.reach);
+                return metrics.block_min_coord + baseline + self.down - metrics.baseline;
             }
             _ => {}
         }
@@ -962,7 +1042,13 @@ fn stays_upright(c: char) -> bool {
             | '\u{FF09}' | '\u{FF0D}' | '\u{FF3B}' | '\u{FF3D}' | '\u{FF5B}'..='\u{FF5E}')
 }
 
-fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>) -> TextLayout {
+/// The first letters decide about the space around a paragraph.
+fn first_style(paragraph: &Paragraph) -> &Style {
+    let first = paragraph.pieces.iter().find(|p| !p.text.is_empty());
+    first.map_or(&paragraph.end, |p| &p.style)
+}
+
+fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>, rules: Rules) -> TextLayout {
     let (scale, less) = match words.fit {
         Fit::Shrink { size, spacing } => (size, 1.0 - spacing),
         _ => (1.0, 0.0),
@@ -972,9 +1058,15 @@ fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>) -> TextLayou
     let (mut y, mut widest) = (0.0, 0.0_f64);
     let mut space_after = 0.0;
     let is_google = words.maker == Maker::Google;
+    let with_text = words.paragraphs.iter().find(|p| p.pieces.iter().any(|p| !p.text.is_empty()));
+    let down = match (words.paragraphs.first().map(|p| p.line), with_text) {
+        (Some(Gap::Points(line)), Some(paragraph)) if words.maker == Maker::Canva => {
+            canva_down(line as f32, first_style(paragraph).size as f32)
+        }
+        _ => 0.0,
+    };
     for (index, paragraph) in words.paragraphs.iter().enumerate() {
-        let first = paragraph.pieces.iter().find(|p| !p.text.is_empty()).map(|p| &p.style);
-        let first = first.unwrap_or(&paragraph.end);
+        let first = first_style(paragraph);
         let space = |gap| {
             if is_google {
                 google_space(gap, first.size * scale)
@@ -988,8 +1080,8 @@ fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>) -> TextLayou
         }
         space_after = space(paragraph.after);
         let number = numbers.next(paragraph);
-        let mut block = set_block(tools, paragraph, first, number, width, (scale, less), words.maker);
-        block.y = y as f32;
+        let mut block = set_block(tools, paragraph, first, number, width, (scale, less), rules);
+        (block.y, block.down) = (y as f32, down);
         y += block.height() as f64;
         let indent = block.layout.lines().next().map_or(0.0, |l| l.metrics().indent);
         let own = block.layout.lines().enumerate().map(|(i, line)| {
@@ -1006,6 +1098,7 @@ fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>) -> TextLayou
         blocks,
         width: widest,
         height: y,
+        kerning: rules.kerning,
         direction: Direction::Across,
         area: (0.0, 0.0),
         origin: (0.0, 0.0),
@@ -1019,8 +1112,12 @@ fn set_block(
     number: usize,
     width: Option<f64>,
     (scale, less): (f64, f64),
-    maker: Maker,
+    rules: Rules,
 ) -> Block {
+    let maker = rules.maker;
+    let (text, runs) = shown_text(paragraph);
+    // Files from Canva call every text English.
+    let rules = Rules { is_traditional: maker == Maker::Canva && is_traditional(&text.text), ..rules };
     let is_google = maker == Maker::Google;
     let fixed = match paragraph.line {
         Gap::Points(points) if maker == Maker::Canva => Some(canva_line(points * scale)),
@@ -1055,66 +1152,78 @@ fn set_block(
             spacing: 0.0,
             ..first.clone()
         };
-        let layout = set_line(tools, &sign, &style, scale, maker);
+        let layout = set_line(tools, &sign, &style, scale, rules);
         let needed = layout.width() as f64 + size * scale * 0.2;
         let x = paragraph.left + paragraph.indent;
         indent = (paragraph.indent + needed).max(0.0);
         (layout, sign, x)
     });
 
-    let (text, runs) = shown_text(paragraph);
-    let mut layout = Layout::new();
     let settings: Vec<_> = runs
         .iter()
         .map(|(range, style)| {
             let size = scale * if style.1 { 0.8 } else { 1.0 };
-            let setting = setting(&mut tools.fonts.collection, style.0, size, maker);
+            let setting = setting(&mut tools.fonts.collection, style.0, size, rules);
             (range.clone(), properties(&setting, style.0, line(style.0), scale))
         })
         .collect();
     // Every line is at least as high as the general style, so that is the smallest one.
     let least = runs.iter().filter(|(range, _)| !range.is_empty()).map(|(_, style)| style.0);
     let least = least.min_by(|a, b| a.size.total_cmp(&b.size)).unwrap_or(first);
-    let base = setting(&mut tools.fonts.collection, least, scale, maker);
-    let mut builder = tools.layouts.ranged_builder(&mut tools.fonts, &text.text, 1.0, false);
-    for property in properties(&base, least, line(least), scale) {
-        // Only letters are raised or lowered, not the line itself.
-        if !matches!(property, StyleProperty::VerticalAlign(_)) {
-            builder.push_default(property);
-        }
-    }
-    builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
-    if is_google {
-        builder.set_line_break_override(Some(&stays_together));
-    }
-    for (range, properties) in settings {
-        for property in properties {
-            builder.push(property, range.clone());
-        }
-    }
-    let pairs = if maker == Maker::Canva { squeezed(&text.text) } else { Vec::new() };
-    for pair in pairs {
-        if let Some((_, (style, _))) = runs.iter().find(|(range, _)| range.contains(&pair.start)) {
-            let spacing = (style.spacing - style.size / 2.0) * scale;
-            builder.push(StyleProperty::LetterSpacing(spacing as f32), pair);
-        }
-    }
+    let base = setting(&mut tools.fonts.collection, least, scale, rules);
     let direction = if paragraph.is_rtl { BaseDirection::Rtl } else { BaseDirection::Ltr };
-    builder.set_base_direction(direction);
     let tabs: Vec<usize> = text.text.match_indices(TAB).map(|(at, _)| at).collect();
-    for (id, &index) in tabs.iter().enumerate() {
-        builder.push_inline_box(InlineBox {
-            id: id as u64,
-            index,
-            width: 0.0,
-            height: 0.0,
-            baseline: None,
-            vertical_align: VerticalAlign::BASELINE,
-        });
-    }
-    builder.build_into(&mut layout, &text.text);
-
-    layout.set_text_indent(indent as f32, IndentOptions::default());
+    // Some letters have another space behind them than their style says.
+    let mut build = |spaces: &[(Range<usize>, f32)]| {
+        let mut builder = tools.layouts.ranged_builder(&mut tools.fonts, &text.text, 1.0, false);
+        for property in properties(&base, least, line(least), scale) {
+            // Only letters are raised or lowered, not the line itself.
+            if !matches!(property, StyleProperty::VerticalAlign(_)) {
+                builder.push_default(property);
+            }
+        }
+        builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+        match maker {
+            Maker::Google => builder.set_line_break_override(Some(&breaks_in_google)),
+            Maker::Canva => builder.set_line_break_override(Some(&breaks_in_browsers)),
+            Maker::PowerPoint => {}
+        }
+        for (range, properties) in &settings {
+            for property in properties {
+                builder.push(property.clone(), range.clone());
+            }
+        }
+        for (range, space) in spaces {
+            builder.push(StyleProperty::LetterSpacing(*space), range.clone());
+        }
+        builder.set_base_direction(direction);
+        for (id, &index) in tabs.iter().enumerate() {
+            builder.push_inline_box(InlineBox {
+                id: id as u64,
+                index,
+                width: 0.0,
+                height: 0.0,
+                baseline: None,
+                vertical_align: VerticalAlign::BASELINE,
+            });
+        }
+        let mut layout = builder.build(&text.text);
+        layout.set_text_indent(indent as f32, IndentOptions::default());
+        layout
+    };
+    let own_space = |at: usize| {
+        let style = runs.iter().find(|(range, _)| range.contains(&at)).map(|(_, style)| style.0);
+        style.map_or((0.0, 0.0), |style| ((style.spacing * scale) as f32, (style.size * scale) as f32))
+    };
+    let pairs = if maker == Maker::Canva { squeezed(&text.text) } else { Vec::new() };
+    let mut spaces: Vec<(Range<usize>, f32)> = pairs
+        .into_iter()
+        .map(|pair| {
+            let (space, size) = own_space(pair.start);
+            (pair, space - size / 2.0)
+        })
+        .collect();
+    let mut layout = build(&spaces);
     let align = match paragraph.align {
         // Which side is the start depends on the direction of the text.
         Align::Left if paragraph.is_rtl => Alignment::Right,
@@ -1124,13 +1233,27 @@ fn set_block(
         Align::Justify => Alignment::Justify,
     };
     // Text boxes from Canva are just as wide as their text, but the numbers in the file are rounded.
-    let more = if maker == Maker::Canva { PIXEL } else { 0.0 };
+    let more = if maker == Maker::Canva { 0.3 } else { 0.0 };
     let room = width.map(|w| (w - paragraph.left + more).max(1.0) as f32);
     if !tabs.is_empty() {
         set_tabs(&mut layout, paragraph, &tabs, room);
     }
     layout.set_alignment(align, AlignmentOptions::default());
     layout.break_all_lines(room);
+    if let (Alignment::Justify, false, Some(room)) = (align, is_google || !tabs.is_empty(), room) {
+        let more = spread(&layout, &text.text, room);
+        if !more.is_empty() {
+            for (place, more) in more {
+                match spaces.iter_mut().find(|(pair, _)| *pair == place) {
+                    Some((_, space)) => *space += more,
+                    None => spaces.push((place.clone(), own_space(place.start).0 + more)),
+                }
+            }
+            layout = build(&spaces);
+            layout.set_alignment(align, AlignmentOptions::default());
+            layout.break_all_lines(Some(room));
+        }
+    }
     let x = if paragraph.is_rtl { 0.0 } else { paragraph.left as f32 };
     let x = match align {
         Alignment::Center => x - more as f32 / 2.0,
@@ -1159,17 +1282,15 @@ fn set_block(
             (room * share, down)
         })
         .collect();
-    let (mut middle, mut dot) = (0.0, None);
+    let (mut shares, mut dot) = ((0.0, 0.0), None);
     if maker == Maker::Canva {
         // The chosen font counts, also for letters that it does not have.
-        let sample = set_line(tools, "x", first, scale, maker);
-        if let Some(run) = sample.lines().next().and_then(|line| line.runs().next()) {
-            let m = run.font_metrics();
-            middle = (m.ascent - m.descent) / 2.0 / run.font_size();
-            if bullet.as_ref().is_some_and(|(_, sign, _)| sign == "\u{2022}") {
-                let (x, y, size) = canva_dot(m.ascent);
-                dot = Some((x, y, size, paragraph.bullet_color.unwrap_or(first.color)));
-            }
+        let (ascent, descent) = reach(tools, first, scale, rules);
+        let size = (first.size * scale) as f32;
+        shares = (ascent / size, descent / size);
+        if bullet.as_ref().is_some_and(|(_, sign, _)| sign == "\u{2022}") {
+            let (x, y, size) = canva_dot(ascent);
+            dot = Some((x, y, size, paragraph.bullet_color.unwrap_or(first.color)));
         }
     }
     let bullet = bullet.map(|(bullet, sign, at)| {
@@ -1193,8 +1314,65 @@ fn set_block(
         dot,
         line: paragraph.line,
         maker,
-        middle,
+        spaces,
+        room: room.map(|room| room - more as f32),
+        reach: shares,
+        down: 0.0,
     }
+}
+
+/// Whether a text is Chinese, with no letters that only simplified Chinese or Japanese has.
+pub fn is_traditional(text: &str) -> bool {
+    const SIMPLIFIED: &str = "\u{4EEC}\u{8FD9}\u{65F6}\u{8BF4}\u{56FD}\u{5BF9}\u{53D1}\u{7ECF}\u{5B66}\u{52A8}\
+        \u{8FDB}\u{79CD}\u{6837}\u{957F}\u{4E1C}\u{8F66}\u{95E8}\u{95EE}\u{95F4}\u{89C1}\u{4E24}\u{8BA9}\u{8FD8}\
+        \u{8FC7}\u{8FB9}\u{56FE}\u{4E66}\u{7535}\u{8BDD}\u{8BED}\u{7231}\u{4E50}\u{5F00}\u{5934}\u{4E1A}\u{4EA7}";
+    let is_other = |c| SIMPLIFIED.contains(c) || matches!(c, '\u{3041}'..='\u{30FA}' | '\u{AC00}'..='\u{D7AF}');
+    text.contains(is_chinese) && !text.contains(is_other)
+}
+
+/// How far the letters of a font reach above and below the baseline.
+fn reach(tools: &mut Tools, style: &Style, scale: f64, rules: Rules) -> (f32, f32) {
+    let sample = set_line(tools, "x", style, scale, rules);
+    let run = sample.lines().next().and_then(|line| line.runs().next());
+    run.map_or((0.0, 0.0), |run| (run.font_metrics().ascent, run.font_metrics().descent))
+}
+
+/// The same for [`canva_baseline`].
+pub fn reach_of(style: &Style) -> (f32, f32) {
+    let (ascent, descent) = with_tools(|tools| reach(tools, style, 1.0, USUAL));
+    let size = style.size.max(1.0) as f32;
+    (ascent / size, descent / size)
+}
+
+pub fn is_chinese(letter: char) -> bool {
+    matches!(letter, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FE30}'..='\u{FE4F}'
+        | '\u{FF00}'..='\u{FFEF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// Lines that fill the whole width have wider spaces. Chinese has no spaces, so there all letters
+/// move apart. Returns the letters that need more space behind them, and how much. Google Slides
+/// does not do this.
+fn spread(layout: &Layout<Ink>, text: &str, room: f32) -> Vec<(Range<usize>, f32)> {
+    let mut found = Vec::new();
+    for line in layout.lines().take(layout.len().max(1) - 1) {
+        let start = line.text_range().start;
+        let own = &text[line.text_range()];
+        if own.ends_with('\n') || !own.contains(is_chinese) {
+            continue;
+        }
+        let own = own.trim_end_matches(' ');
+        let pairs = own.char_indices().zip(own.chars().skip(1));
+        let places = pairs.filter(|((_, a), b)| *a == ' ' || is_chinese(*a) || is_chinese(*b));
+        let places: Vec<_> = places.map(|((at, a), _)| start + at..start + at + a.len_utf8()).collect();
+        let metrics = line.metrics();
+        // A bit less, so that the line does not break earlier.
+        let free = room - metrics.indent - metrics.advance + metrics.hanging_advance - 0.05;
+        if free > 0.0 {
+            let each = free / places.len().max(1) as f32;
+            found.extend(places.into_iter().map(|place| (place, each)));
+        }
+    }
+    found
 }
 
 /// The room that spaces at the end of a line take. PowerPoint leaves them out when it puts text in
@@ -1207,15 +1385,25 @@ fn end_spaces(line: &parley::Line<Ink>, text: &str) -> f32 {
     (spaces.map(|cluster| cluster.advance()).sum::<f32>() - line.metrics().hanging_advance).max(0.0)
 }
 
-/// Google Slides breaks long addresses only where the line is full, not at their signs.
-fn stays_together(place: LineBreakContext) -> Option<bool> {
+/// Google Slides breaks addresses and words with a hyphen only where the line is full, not at their
+/// signs. Between Chinese letters it breaks before some signs that others keep out of the first place.
+fn breaks_in_google(place: LineBreakContext) -> Option<bool> {
     let is_inside = place.before.is_ascii_graphic() && place.after.is_ascii_graphic();
-    (is_inside && place.before != '-').then_some(false)
+    // These can be the first in a line there.
+    const SIGNS: &str = "\u{FF0C}\u{FF1B}\u{FF1A}\u{FF5E}\u{2026}\u{2014}\u{B7}}\"'%-/";
+    const OPENING: &str = "\u{FF08}\u{300C}\u{300E}\u{3010}\u{300A}\u{3008}\u{3014}";
+    let is_free = is_chinese(place.before) && !OPENING.contains(place.before) && SIGNS.contains(place.after);
+    is_free.then_some(true).or(is_inside.then_some(false))
+}
+
+/// Browsers, and Canva with them, do not break an address behind `/`.
+fn breaks_in_browsers(place: LineBreakContext) -> Option<bool> {
+    (place.before == '/' && place.after.is_ascii_graphic()).then_some(false)
 }
 
 /// A single line in one style, such as a bullet.
-fn set_line(tools: &mut Tools, text: &str, style: &Style, scale: f64, maker: Maker) -> Layout<Ink> {
-    let setting = setting(&mut tools.fonts.collection, style, scale, maker);
+fn set_line(tools: &mut Tools, text: &str, style: &Style, scale: f64, rules: Rules) -> Layout<Ink> {
+    let setting = setting(&mut tools.fonts.collection, style, scale, rules);
     let mut builder = tools.layouts.ranged_builder(&mut tools.fonts, text, 1.0, false);
     for property in properties(&setting, style, LineHeight::MetricsRelative(1.0), scale) {
         builder.push_default(property);
@@ -1416,7 +1604,7 @@ pub struct Label {
 
 impl Label {
     pub fn new(text: &str, style: &Style) -> Label {
-        let layout = with_tools(|tools| set_line(tools, text, style, 1.0, Maker::PowerPoint));
+        let layout = with_tools(|tools| set_line(tools, text, style, 1.0, USUAL));
         Label { layout, text: text.to_owned() }
     }
 
@@ -1503,6 +1691,35 @@ mod tests {
             assert!((plain - spaces).abs() < 0.01, "{align:?}: {spaces} is not {plain}");
         }
         assert!(start(Align::Left, "HAPPY") < start(Align::Center, "HAPPY") - 50.0);
+    }
+
+    #[test]
+    fn google_and_browsers_break_lines_at_other_signs() {
+        let look = crate::blank::new(&crate::blank::DESIGNS[0]);
+        let scene = look.scene(0);
+        let mut words = scene.shapes.iter().find_map(|s| s.words.clone()).unwrap();
+        (words.insets, words.wraps) = ([0.0; 4], true);
+        // The first line of a text in a box that is only a bit too narrow for all of it.
+        let mut first = |maker: Maker, text: &str| {
+            let paragraph = &mut words.paragraphs[0];
+            (paragraph.align, paragraph.left, paragraph.indent) = (Align::Left, 0.0, 0.0);
+            let style = Style { size: 20.0, ..paragraph.end.clone() };
+            let room = width(text, &style, true) - 1.0;
+            paragraph.pieces = vec![Piece { text: text.to_owned(), style }];
+            words.maker = maker;
+            let ends = TextLayout::new(&words, room, 400.0).ends(0);
+            assert_eq!(ends.len(), 2, "{text}");
+            text[..ends[0].0].to_owned()
+        };
+        assert_eq!(first(Maker::PowerPoint, "is well-known"), "is well-");
+        assert_eq!(first(Maker::Google, "is well-known"), "is ");
+        assert_eq!(first(Maker::Canva, "at one.org/two"), "at ");
+        // Two Chinese letters and a comma, which most programs do not put first in a line.
+        let text = "\u{4E2D}\u{4E2D}\u{FF0C}";
+        assert_eq!(first(Maker::PowerPoint, text), "\u{4E2D}");
+        assert_eq!(first(Maker::Google, text), "\u{4E2D}\u{4E2D}");
+        // But not a full stop.
+        assert_eq!(first(Maker::Google, "\u{4E2D}\u{4E2D}\u{3002}"), "\u{4E2D}");
     }
 
     #[test]

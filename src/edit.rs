@@ -108,6 +108,15 @@ pub fn shape_mut(slide: &mut Element, id: u32) -> Option<&mut Element> {
     }
 }
 
+/// The same shape, or what holds its versions.
+pub fn place_mut(slide: &mut Element, id: u32) -> Option<&mut Element> {
+    let (parent, index) = parent_of(slide.at_mut(&["p:cSld", "p:spTree"])?, id)?;
+    match &mut parent.children[index] {
+        Node::Element(place) => Some(place),
+        Node::Text(_) => None,
+    }
+}
+
 /// The text body of a shape, or of a cell in it.
 pub fn text_body_mut(shape: &mut Element, cell: Option<(usize, usize)>) -> Option<&mut Element> {
     let Some((row, column)) = cell else {

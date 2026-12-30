@@ -340,17 +340,7 @@ impl Painter<'_> {
                 None => return,
             },
         };
-        let mut path = path.clone();
-        let mut tips = Vec::new();
-        if line.start.tip != Tip::None || line.end.tip != Tip::None {
-            let mut ends = Ends::of(&path);
-            if let Some(ends) = &mut ends {
-                for (is_start, end) in [(true, line.start), (false, line.end)] {
-                    tips.extend(ends.tip(is_start, end, line.width as f32));
-                }
-                path = ends.path().unwrap_or(path);
-            }
-        }
+        let (path, tips) = with_tips(path, line);
         self.canvas.stroke(&path, &paint, &stroke_of(line), at);
         for (tip, width) in tips {
             match width {
@@ -649,6 +639,25 @@ pub fn stroke_of(line: &Line) -> Stroke {
     }
 }
 
+/// What a line is made of: itself, which can be shorter than its path, and its tips. Open arrows
+/// are drawn as lines with the width given, and other tips are areas.
+pub fn with_tips(path: &Path, line: &Line) -> (Path, Vec<(Path, Option<f32>)>) {
+    let mut tips = Vec::new();
+    let is_shorter = line.is_inside && line.cap == Cap::Round;
+    if line.start.tip == Tip::None && line.end.tip == Tip::None && !is_shorter {
+        return (path.clone(), tips);
+    }
+    let Some(mut ends) = Ends::of(path) else { return (path.clone(), tips) };
+    let width = line.width as f32;
+    for (is_start, end) in [(true, line.start), (false, line.end)] {
+        if end.tip == Tip::None && is_shorter {
+            ends.shorten(is_start, width / 2.0);
+        }
+        tips.extend(ends.tip(is_start, end, width, is_shorter));
+    }
+    (ends.path().unwrap_or_else(|| path.clone()), tips)
+}
+
 fn is_closed(path: &Path) -> bool {
     path.segments().last() == Some(PathSegment::Close)
 }
@@ -719,8 +728,17 @@ impl Ends {
         }
     }
 
-    /// The form at the end of a line. Open arrows are drawn as lines with the width given.
-    fn tip(&mut self, is_start: bool, end: LineEnd, width: f32) -> Option<(Path, Option<f32>)> {
+    fn shorten(&mut self, is_start: bool, by: f32) {
+        let (tip, inner) = self.end(is_start);
+        let along = tip - inner;
+        if along.length() > by {
+            self.set_end(is_start, tip - Point::from((along.x * by / along.length(), along.y * by / along.length())));
+        }
+    }
+
+    /// The form at the end of a line. Open arrows are drawn as lines with the width given. All of
+    /// a tip can lie within the line.
+    fn tip(&mut self, is_start: bool, end: LineEnd, width: f32, is_inside: bool) -> Option<(Path, Option<f32>)> {
         if end.tip == Tip::None {
             return None;
         }
@@ -764,6 +782,7 @@ impl Ends {
                 (circle.transform(turned.pre_scale(length / 2.0, half))?, 0.0)
             }
             Tip::Arrow => {
+                let length = if is_inside { length + width * 0.5 } else { length };
                 let path = polygon(&[(length, half), (width * 0.5, 0.0), (length, -half)], false)?;
                 self.set_end(is_start, Point::from(at(width * 0.8, 0.0)));
                 return Some((path, Some(width)));

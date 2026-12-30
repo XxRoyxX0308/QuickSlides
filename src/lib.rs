@@ -10,7 +10,7 @@
 //!   `table`, `chart` (with `numbers`) and `images` (with `metafile`, and `film` for those that move)
 //! - `render`, `text`: drawing a scene on a `canvas`, which is a picture (`raster`) or a `pdf`
 //! - `embedded`: fonts that come inside a presentation
-//! - `google`: what files need to look the same in Google Slides
+//! - `google`, `canva`: what files need to look the same in Google Slides and in Canva
 //! - `blank`: new presentations
 //! - `open`: files of all kinds. `ppt` (with `ppt_shapes`) and `odp` (with `odp_shapes`,
 //!   `odp_paths` and `svm`) read those of other programs, and `convert` makes new ones of them
@@ -25,6 +25,7 @@
 
 pub mod app;
 pub mod blank;
+pub mod canva;
 pub mod canvas;
 pub mod clipboard;
 pub mod chart;

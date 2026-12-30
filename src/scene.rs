@@ -401,13 +401,13 @@ fn is_from_google(package: &Package, master: &Element) -> bool {
     names.any(|name| name.starts_with("Google Shape;"))
 }
 
-/// Canva notes its name in the file.
+/// Canva notes its name in the file. In older files there is only the name that a design has there.
 pub fn is_from_canva(package: &Package) -> bool {
-    let notes = package.related("", "custom-properties").and_then(|part| package.xml(&part));
-    let mut notes = notes.into_iter().flat_map(|notes| notes.elements());
-    notes.any(|note| {
-        note.attr("name") == Some("Producer") && note.elements().any(|value| value.text() == "Canva")
-    })
+    let about = |kind: &str| package.related("", kind).and_then(|part| package.xml(&part));
+    let is_name = |e: &Element| e.attr("name") == Some("Producer") && e.elements().any(|value| value.text() == "Canva");
+    let is_design = |name: String| name.len() == 11 && name.starts_with("DA");
+    about("custom-properties").is_some_and(|notes| notes.elements().any(is_name))
+        || about("core-properties").and_then(|notes| notes.find("identifier")).is_some_and(|e| is_design(e.text()))
 }
 
 /// A child by its name without prefix, as drawings in other parts use other prefixes.
@@ -601,13 +601,16 @@ impl<'a> Reader<'a> {
             })
             .or_else(|| reference("a:fillRef").map(|r| look.fill_of_ref(r)))
             .unwrap_or_default();
+        let is_line = shape.is_line();
         let lines: Vec<&Element> = own.iter().filter_map(|p| p.child("a:ln")).collect();
         shape.line = look.line(&lines, reference("a:lnRef"));
-        // Canva draws outlines this way, although the file cannot say so.
-        let is_from_canva = self.maker == Maker::Canva && geometry("a:custGeom").is_some();
-        shape.line.iter_mut().for_each(|line| line.is_inside = is_from_canva);
+        if let (Maker::Canva, Some(line)) = (self.maker, &mut shape.line) {
+            // Canva draws lines this way, although the file cannot say so.
+            line.is_inside = is_line || geometry("a:custGeom").is_some();
+            line.width *= if is_line { unit.scale.0 } else { 1.0 };
+        }
         shape.shadow = look.shadow(own, reference("a:effectRef"));
-        if shape.is_line() {
+        if is_line {
             shape.fill = Fill::None;
         }
         self.text(e, &layers, layer, look, &mut shape);

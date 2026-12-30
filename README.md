@@ -33,8 +33,12 @@ file, so QuickSlides gets them from YouTube, and saves them with it. It also lea
 things that nobody can bring back, such as the round corners of photos.
 
 Google Slides makes the lines of files from Canva too high and does not know some of their
-fonts. A file that QuickSlides saves tells it where the lines are and which similar font to
-use, and videos become pictures there that link to them.
+fonts. A file that QuickSlides saves tells it where the lines are, where they end and which
+similar font to use, and videos become pictures there that link to them.
+
+Canva puts text a bit higher or lower than other programs. A file that QuickSlides saves has
+a version of its texts for Canva, too, which other programs never show. Files from PowerPoint
+do not get these versions, and change only where you change them.
 
 PowerPoint gets some fonts from the internet. Two that many of its templates have,
 Selawik and Source Sans Pro, come with QuickSlides, so these slides look right on
@@ -155,7 +159,7 @@ the slides are drawn from there. This is why nothing gets lost.
 | `images.rs`, `metafile.rs` | Pictures, and old Windows drawings |
 | `render.rs`, `text.rs` | Drawing a scene and its text |
 | `embedded.rs` | Fonts that come inside a presentation |
-| `google.rs` | What files need to look the same in Google Slides |
+| `google.rs`, `canva.rs` | What files need to look the same in Google Slides and in Canva |
 | `canvas.rs`, `raster.rs`, `pdf.rs` | What to draw on: a picture or a PDF |
 | `blank.rs` | New presentations |
 | `open.rs` | Opening files of all kinds |

@@ -350,6 +350,14 @@ impl Package {
         }
     }
 
+    /// Lets a reference to the internet go to another address.
+    pub fn readdress(&mut self, part: &str, id: &str, address: &str) {
+        let list = self.xml_mut(&rels_name(part));
+        if let Some(rel) = list.and_then(|l| l.elements_mut().find(|e| e.attr("Id") == Some(id))) {
+            rel.set("Target", address);
+        }
+    }
+
     pub fn remove_rel(&mut self, part: &str, id: &str) {
         if let Some(list) = self.xml_mut(&rels_name(part)) {
             list.children

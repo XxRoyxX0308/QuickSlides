@@ -670,13 +670,16 @@ fn videos_have_a_cover() {
     assert_eq!((color(&saved, 188.0), color(&saved, 192.0)), (RED, Color::rgb(30, 30, 200)));
     let scene = saved.scene(0);
     let Body::Picture(shown, Some(media)) = &scene.shape(id).unwrap().body else { panic!("a video") };
-    assert!(!media::has_no_cover(&saved.package, &shown.part) && *media == web);
+    assert!(!media::has_no_cover(&saved.package, &shown.part) && media.youtube() == web.youtube());
+    // PowerPoint only plays the page that has nothing but the video.
+    assert_eq!(*media, Media::Web("https://www.youtube.com/embed/test_engine".to_owned()));
     // Google Slides knows no videos in files, so it gets a picture with a link.
     let package = Package::read(&deck.write().unwrap()).unwrap();
     let versions = package.xml(deck.part(0)).unwrap().find("AlternateContent").unwrap();
-    let [first, second] = ["mc:Choice", "mc:Fallback"].map(|name| versions.at(&[name, "p:pic"]).unwrap());
+    let pictures: Vec<&Element> = versions.elements().map(|e| e.child("p:pic").unwrap()).collect();
+    let [canva, first, second] = pictures[..] else { panic!("{versions:?}") };
     assert!(first.find("videoFile").is_some() && first.find("hlinkClick").is_none());
-    assert!(second.find("videoFile").is_none());
+    assert!(second.find("videoFile").is_none() && canva.to_bytes() == second.to_bytes());
     let link = second.find("hlinkClick").and_then(|link| link.attr("r:id")).unwrap();
     assert_eq!(package.rel(deck.part(0), link).unwrap().target, ADDRESS);
     // Here, the file has the gray picture as before, and a picture that somebody chose stays.
@@ -734,6 +737,14 @@ fn files_from_canva_look_like_there() {
     let notes = r#"<Properties><property name="Producer"><vt:lpwstr>Canva</vt:lpwstr></property></Properties>"#;
     deck.package.insert_xml("docProps/custom.xml", build(notes), "application/vnd.openxmlformats-officedocument.custom-properties+xml");
     deck.package.relate("", "custom-properties", "docProps/custom.xml");
+    // Older files have only the name of the design.
+    let mut older = deck.clone();
+    older.package.remove("docProps/custom.xml");
+    assert!((step(&older) - 50.4).abs() < 0.01);
+    let notes = r#"<cp:coreProperties><dc:identifier>DAG1a2B3c4D</dc:identifier></cp:coreProperties>"#;
+    older.package.insert_xml("docProps/core.xml", build(notes), "application/vnd.openxmlformats-package.core-properties+xml");
+    older.package.relate("", "metadata/core-properties", "docProps/core.xml");
+    assert!((step(&older) - 50.25).abs() < 0.01);
     // There, a line has only whole pixels, which are 67 here, and outlines stay inside.
     assert!((step(&deck) - 50.25).abs() < 0.01);
     assert_eq!((pixel(&deck, 0, 497.0, 150.0), pixel(&deck, 0, 507.0, 150.0)), (Color::WHITE, RED));
@@ -950,7 +961,7 @@ fn google_gets_fonts_and_lines_that_it_knows() {
     assert_eq!((runs[0].attr("b"), runs[0].attr("spc")), (Some("0"), None));
     let own = deck.scene(0).shape(id).unwrap().words.as_ref().unwrap().paragraphs[0].pieces[2].style.clone();
     let width = |font: &str, spacing: f64| {
-        quickslides::text::width("two", &Style { latin: Some(font.to_owned()), spacing, ..own.clone() })
+        quickslides::text::width("two", &Style { latin: Some(font.to_owned()), spacing, ..own.clone() }, true)
     };
     let spacing = runs[1].number("spc").unwrap() / 100.0;
     assert!(spacing < -0.3, "{spacing}");
@@ -985,12 +996,55 @@ fn google_gets_fonts_and_lines_that_it_knows() {
     // Other programs see what is here, and there is only one version once the file is open.
     let package = Package::read(&deck.write().unwrap()).unwrap();
     let mut versions = 0;
-    package.xml(deck.part(0)).unwrap().walk(&mut |e| versions += (e.name == "mc:AlternateContent") as usize);
+    package.xml(deck.part(0)).unwrap().walk(&mut |e| versions += (e.attr("Requires") == Some("a14")) as usize);
     assert_eq!(versions, 1);
     let again = reopen(&deck);
     assert_eq!(again.root(0).to_bytes(), deck.root(0).to_bytes());
     assert!(again.scene(0).shape(id).unwrap().takes_text());
     keep(&deck, "google-fonts");
+}
+
+#[test]
+fn lines_and_arrows_stay_the_same_in_google() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(50.0, 100.0, 400.0, 100.0), 20.0);
+    write(&mut deck, 0, shape(id), "Wide words");
+    let words = deck.scene(0).shape(id).unwrap().words.clone().unwrap();
+    let width = |text: &str| quickslides::text::width(text, &words.paragraphs[0].pieces[0].style, true);
+    // The second word nearly fits into the first line, and Google Slides might put it there.
+    let room = width("Wide words") - 0.2;
+    deck.set_frame(0, id, frame(50.0, 100.0, room + words.insets[0] + words.insets[2], 100.0));
+    let runs = |deck: &Deck| -> Vec<(String, Option<f64>)> {
+        let saved = for_google(deck, id);
+        let runs = saved.child("p:txBody").unwrap().child("a:p").unwrap().all("a:r");
+        runs.map(|run| (run.child("a:t").unwrap().text(), run.child("a:rPr").and_then(|e| e.number("spc")))).collect()
+    };
+    let saved = runs(&deck);
+    let texts: Vec<&str> = saved.iter().map(|(text, _)| text.as_str()).collect();
+    assert_eq!(texts, ["Wide", " ", "words"]);
+    // Nobody sees how wide the space at the end is, but nothing fits next to it.
+    let space = saved[1].1.unwrap() / 100.0;
+    assert!(width("Wide ") + space + width("words") > room + 5.0, "{space}");
+    assert_eq!((saved[0].1.unwrap_or(0.0), saved[2].1.unwrap_or(0.0)), (0.0, 0.0));
+    assert_eq!(reopen(&deck).root(0).to_bytes(), deck.root(0).to_bytes());
+
+    // A text that nobody sees has only one version, whatever its lines are like.
+    let blank = deck.add_text(0, frame(50.0, 300.0, 400.0, 100.0), 20.0);
+    let line = r#"<a:p><a:pPr><a:lnSpc><a:spcPts val="3000"/></a:lnSpc></a:pPr><a:r><a:rPr sz="2000"/><a:t> </a:t></a:r></a:p>"#;
+    deck.change_text(0, shape(blank), |body| {
+        body.remove("a:p");
+        body.push(build(line));
+    });
+    // Arrows at the start or at the end of a line.
+    deck.add_line(0, frame(500.0, 100.0, 100.0, 0.0), Tip::Arrow);
+    let line = deck.add_line(0, frame(500.0, 200.0, 100.0, 0.0), Tip::None);
+    deck.set_line(0, line, LineChange::Start(Tip::Arrow));
+    let package = Package::read(&deck.write().unwrap()).unwrap();
+    let mut versions = 0;
+    package.xml(deck.part(0)).unwrap().walk(&mut |e| versions += (e.attr("Requires") == Some("a14")) as usize);
+    assert_eq!(versions, 3);
+    assert_eq!(reopen(&deck).root(0).to_bytes(), deck.root(0).to_bytes());
+    keep(&deck, "google-lines");
 }
 
 #[test]
@@ -1036,7 +1090,7 @@ fn files_from_canva_look_the_same_in_google() {
     let own = deck.scene(0).shape(id).unwrap().words.as_ref().unwrap().paragraphs[0].pieces[0].style.clone();
     let space = |letter: &str, usual: f64| {
         let other = Style { latin: Some(quickslides::text::SANS_WIDTHS.to_owned()), ..own.clone() };
-        let more = quickslides::text::width(letter, &own) - quickslides::text::width(letter, &other);
+        let more = quickslides::text::width(letter, &own, true) - quickslides::text::width(letter, &other, true);
         assert!(more.abs() > 0.01);
         ((usual + more) * 100.0).round().to_string()
     };
@@ -1061,6 +1115,145 @@ fn files_from_canva_look_the_same_in_google() {
     // It is all as before when it is open here again.
     assert_eq!(reopen(&deck).root(0).to_bytes(), deck.root(0).to_bytes());
     keep(&deck, "google-canva");
+}
+
+/// The version of a text that is only for Canva.
+fn for_canva(deck: &Deck, id: u32) -> Element {
+    let package = Package::read(&deck.write().unwrap()).unwrap();
+    let mut found = None;
+    package.xml(deck.part(0)).unwrap().walk(&mut |e| {
+        let shape = e.elements().next().filter(|_| e.attr("Requires") == Some("canva"));
+        let is_it = |e: &&Element| e.find("cNvPr").and_then(|c| c.attr("id")) == Some(&id.to_string());
+        found = found.take().or(shape.filter(is_it).cloned());
+    });
+    found.unwrap()
+}
+
+#[test]
+fn canva_gets_texts_that_it_puts_in_the_same_place() {
+    // This page is one and a half times as large in Canva, but not the edges of text.
+    const SCALE: f64 = 1.5;
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(50.0, 100.0, 400.0, 100.0), 30.0);
+    let line = |inside: &str, style: &str| format!("<a:p><a:pPr {style}>{inside}</a:pPr><a:r><a:rPr sz=\"3000\"/><a:t>Some words</a:t></a:r></a:p>");
+    let set = |deck: &mut Deck, text: String| {
+        deck.change_text(0, shape(id), |body| {
+            body.remove("a:p");
+            body.children.extend(build(&format!("<a:txBody>{text}</a:txBody>")).children);
+            let place = body.child_mut("a:bodyPr").unwrap();
+            [("lIns", 91440), ("tIns", 254000), ("rIns", 91440)].into_iter().for_each(|(name, inset)| place.set(name, inset));
+        });
+    };
+    let gap = r#"<a:lnSpc><a:spcPct val="150000"/></a:lnSpc><a:spcAft><a:spcPts val="1000"/></a:spcAft>"#;
+    set(&mut deck, line(gap, "") + &line(gap, ""));
+    let version = for_canva(&deck, id);
+    let inset = |version: &Element, name: &str| version.child("p:txBody").unwrap().child("a:bodyPr").unwrap().number(name).unwrap() / 12700.0;
+    assert!(about(inset(&version, "lIns"), 7.2 * SCALE) && about(inset(&version, "rIns"), 7.2 * SCALE));
+
+    // Canva puts the first baseline where a line of the usual height would have it.
+    let scene = deck.scene(0);
+    let words = scene.shape(id).unwrap().words.clone().unwrap();
+    let layout = render::lay_out(&words, [0.0, 0.0, 400.0, 100.0]);
+    let own: Vec<f64> = (0..2).map(|index| layout.baselines(index).next().unwrap().0).collect();
+    let second = version.child("p:txBody").unwrap().all("a:p").nth(1).unwrap().child("a:pPr").unwrap().clone();
+    let value = |path: [&str; 2]| second.at(&path).unwrap().number("val").unwrap();
+    // All of this is in points on the page here. The middle of the first line stays when lines are higher.
+    let height = value(["a:lnSpc", "a:spcPct"]) / 1e5 * 36.0;
+    let reach = quickslides::text::reach_of(&words.paragraphs[0].pieces[0].style);
+    let baseline = quickslides::text::canva_baseline((height * SCALE) as f32, (30.0 * SCALE) as f32, reach) as f64 / SCALE;
+    let first = inset(&version, "tIns") / SCALE + (36.0 - height) / 2.0 + baseline;
+    assert!((first - own[0]).abs() < 0.01, "{first} is not {}", own[0]);
+    // A gap has whole pixels.
+    let next = first + height + value(["a:spcBef", "a:spcPts"]) / 100.0;
+    assert!((next - own[1]).abs() < 0.3, "{next} is not {}", own[1]);
+
+    // A list begins further to the left there, and its text is where it is here.
+    let list = r#"<a:buFont typeface="Arial"/><a:buChar char="&#8226;"/>"#;
+    set(&mut deck, line(list, r#"marL="685800" indent="-685800""#));
+    let version = for_canva(&deck, id);
+    let place = version.find("a:pPr").or_else(|| version.find("pPr")).unwrap();
+    let start = place.number("marL").unwrap() + place.number("indent").unwrap();
+    let x = version.find("off").unwrap().number("x").unwrap();
+    let text = (x + start) / 12700.0 + inset(&version, "lIns") / SCALE + 0.95 * 30.0 * SCALE;
+    assert!((text - (50.0 + 7.2 + 54.0)).abs() < 0.1, "{text}");
+
+    // Without a bullet it does not move the text at all, so the box has to begin where the first line does.
+    set(&mut deck, line("<a:buNone/>", r#"marL="685800" indent="-228600""#));
+    let version = for_canva(&deck, id);
+    let text = version.find("off").unwrap().number("x").unwrap() / 12700.0 + inset(&version, "lIns") / SCALE;
+    assert!((text - (50.0 + 7.2 + 54.0 - 18.0)).abs() < 0.1, "{text}");
+
+    // Nothing of this is left when the file is open again.
+    assert_eq!(reopen(&deck).root(0).to_bytes(), deck.root(0).to_bytes());
+    keep(&deck, "canva");
+}
+
+#[test]
+fn canva_gets_letters_and_lines_that_end_in_the_same_place() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(50.0, 100.0, 600.0, 100.0), 40.0);
+    let set = |deck: &mut Deck, text: &str, align: &str| {
+        let text = format!(r#"<a:p><a:pPr algn="{align}"/><a:r><a:rPr sz="4000"><a:latin typeface="Arial"/></a:rPr><a:t>{text}</a:t></a:r></a:p>"#);
+        deck.change_text(0, shape(id), |body| {
+            body.remove("a:p");
+            body.push(build(&text));
+        });
+    };
+    let runs = |deck: &Deck| -> Vec<(String, Option<f64>)> {
+        let version = for_canva(deck, id);
+        let runs = version.child("p:txBody").unwrap().child("a:p").unwrap().elements().filter(|e| e.name != "a:pPr");
+        let text = |e: &Element| e.child("a:t").map_or("/".to_owned(), Element::text);
+        runs.map(|e| (text(e), e.child("a:rPr").and_then(|style| style.number("spc")))).collect()
+    };
+    // It has no kerning, but one space for all letters. Spaces at the end would move the text to the
+    // left.
+    set(&mut deck, "ATo  ", "ctr");
+    let style = deck.scene(0).shape(id).unwrap().words.as_ref().unwrap().paragraphs[0].pieces[0].style.clone();
+    let width = |text: &str, kerning: bool| quickslides::text::width(text, &style, kerning);
+    let more = width("ATo", true) - width("ATo", false);
+    assert!(more < -2.0);
+    assert_eq!(runs(&deck), [("ATo".to_owned(), Some((more / 2.0 * 100.0).round()))]);
+
+    // It takes the space of most letters for all, so letters of other sizes need the same share.
+    let two = r#"<a:p><a:r><a:rPr sz="4000" spc="400"/><a:t>nnn</a:t></a:r><a:r><a:rPr sz="2000"/><a:t>nnn</a:t></a:r></a:p>"#;
+    deck.change_text(0, shape(id), |body| {
+        body.remove("a:p");
+        body.push(build(two));
+    });
+    assert_eq!(runs(&deck), [("nnn".to_owned(), Some(300.0)), ("nnn".to_owned(), Some(150.0))]);
+
+    // Google Slides does not end a line at a hyphen, but browsers do.
+    let named = r#"<p:sp><p:nvSpPr><p:cNvPr id="99" name="Google Shape;6;p1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>"#;
+    let master = "ppt/slideMasters/slideMaster1.xml";
+    deck.package.xml_mut(master).unwrap().at_mut(&["p:cSld", "p:spTree"]).unwrap().push(build(named));
+    let app = deck.package.rels("").into_iter().find(|rel| rel.kind == "extended-properties").unwrap();
+    deck.package.remove_rel("", &app.id);
+    set(&mut deck, "nnn nnn-nnn", "l");
+    deck.set_frame(0, id, frame(50.0, 100.0, width("nnn nnn-n", true) + 14.4, 100.0));
+    let texts: Vec<String> = runs(&deck).into_iter().map(|(text, _)| text).collect();
+    assert_eq!(texts.concat(), "nnn /nnn-nnn");
+    assert_eq!(reopen(&deck).root(0).to_bytes(), deck.root(0).to_bytes());
+}
+
+#[test]
+fn text_in_shapes_gets_its_own_box_in_canva() {
+    let mut deck = new_deck();
+    let id = deck.add_shape(0, "ellipse", frame(100.0, 100.0, 200.0, 100.0));
+    write(&mut deck, 0, shape(id), "Round");
+    let scene = deck.scene(0);
+    let [left, top, right, _] = scene.shape(id).unwrap().text_area;
+    // The group has a number of its own.
+    let group = for_canva(&deck, id + 1_000_000);
+    assert_eq!(group.name, "p:grpSp");
+    let shapes: Vec<&Element> = group.all("p:sp").collect();
+    let [outside, inside] = shapes[..] else { panic!("{group:?}") };
+    let has_outline = |e: &Element, name: &str| e.at(&["p:spPr", "a:prstGeom"]).unwrap().attr("prst") == Some(name);
+    assert!(has_outline(outside, "ellipse") && outside.child("p:txBody").is_none());
+    assert!(has_outline(inside, "rect") && inside.at(&["p:spPr", "a:noFill"]).is_some());
+    let place = quickslides::scene::read_frame(inside.at(&["p:spPr", "a:xfrm"]).unwrap());
+    assert!(about(place.x, 100.0 + left) && about(place.w, right - left) && place.y <= 100.0 + top + 0.1);
+    assert_eq!(reopen(&deck).root(0).to_bytes(), deck.root(0).to_bytes());
+    keep(&deck, "canva-shapes");
 }
 
 #[test]

@@ -106,7 +106,7 @@ pub struct Line {
     pub join: Join,
     pub start: LineEnd,
     pub end: LineEnd,
-    /// All of it lies within the shape, and not half of it.
+    /// All of it lies within the shape, and not half of it. This counts for round ends, too.
     pub is_inside: bool,
 }
 
