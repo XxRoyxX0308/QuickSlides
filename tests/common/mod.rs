@@ -31,6 +31,20 @@ pub fn frame(x: f64, y: f64, w: f64, h: f64) -> Frame {
     Frame { x, y, w, h, ..Frame::default() }
 }
 
+/// A picture that moves: it has each of these colors for a tenth of a second.
+pub fn film(colors: &[[u8; 3]]) -> Import {
+    let mut bytes = Vec::new();
+    let mut encoder = gif::Encoder::new(&mut bytes, 40, 40, &[]).unwrap();
+    encoder.set_repeat(gif::Repeat::Infinite).unwrap();
+    for color in colors {
+        let mut frame = gif::Frame::from_rgb(40, 40, &color.repeat(40 * 40));
+        frame.delay = 10;
+        encoder.write_frame(&frame).unwrap();
+    }
+    drop(encoder);
+    images::import(bytes).unwrap()
+}
+
 /// A picture with the left half in one color and the right half in another.
 pub fn picture(width: u32, height: u32) -> Import {
     let image = image::RgbaImage::from_fn(width, height, |x, _| {

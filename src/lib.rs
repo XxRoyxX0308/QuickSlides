@@ -7,7 +7,7 @@
 //! - `deck`: a presentation and its slides, with undo
 //! - `edit`, `typing`: changes to the things on a slide, and to text
 //! - `scene`: a slide with everything looked up, made of `shapes`, `colors`, `style`, `words`,
-//!   `table`, `chart` (with `numbers`) and `images` (with `metafile`)
+//!   `table`, `chart` (with `numbers`) and `images` (with `metafile`, and `film` for those that move)
 //! - `render`, `text`: drawing a scene on a `canvas`, which is a picture (`raster`) or a `pdf`
 //! - `embedded`: fonts that come inside a presentation
 //! - `google`: what files need to look the same in Google Slides
@@ -34,6 +34,7 @@ pub mod document;
 pub mod edit;
 pub mod embedded;
 pub mod export;
+pub mod film;
 pub mod google;
 pub mod handles;
 pub mod icon;

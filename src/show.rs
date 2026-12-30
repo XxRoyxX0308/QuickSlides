@@ -91,6 +91,7 @@ impl Show {
             {
                 let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                 ui.painter().image(picture, frame, all, Color32::WHITE);
+                pictures.play(ui.painter(), Place::Show(deck.id(slide)), deck, slide, frame);
             }
         }
         if self.slide().is_none() {

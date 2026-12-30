@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::folder;
+use common::{film, folder, frame, picture};
 use eframe::egui::{
     CursorIcon, Event, ImeEvent, Key, Modifiers, OutputCommand, PointerButton, Pos2, Role, Vec2, pos2,
     vec2,
@@ -11,7 +11,9 @@ use eframe::egui::{
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use quickslides::app::QuickSlides;
+use quickslides::colors::Color;
 use quickslides::document::Document;
+use quickslides::edit::LineChange;
 use quickslides::export::Format;
 use quickslides::lang::Lang;
 use quickslides::scene::{Body, Frame};
@@ -93,6 +95,16 @@ impl Window {
             let mut all = self.harness.get_all_by_role(Role::Button);
             let found = all.find(|b| b.accesskit_node().label().is_some_and(is_it));
             found.unwrap_or_else(|| panic!("no button {name}")).click();
+        }
+        self.harness.run_steps(3);
+    }
+
+    /// The first field for a number with this name.
+    fn click_field(&mut self, name: &str) {
+        {
+            let mut all = self.harness.get_all_by_role(Role::SpinButton);
+            let found = all.find(|f| f.accesskit_node().label().is_some_and(|label| label == name));
+            found.unwrap_or_else(|| panic!("no field {name}")).click();
         }
         self.harness.run_steps(3);
     }
@@ -486,6 +498,87 @@ fn the_panel_changes_what_is_selected() {
     let shapes = w.document().scene().shapes.clone();
     assert_eq!(shapes.iter().find(|s| !s.is_fixed).unwrap().id, id);
     w.shot("panel_shape");
+}
+
+#[test]
+fn a_look_at_something_does_not_change_it() {
+    let mut w = Window::with_new("look_only");
+    w.press("New slide");
+    w.document().add_picture(&picture(200, 200), None, None);
+    let id = w.selected().id;
+    // Someone has moved the picture out of its frame, so there is nothing to see. The outline is
+    // thicker than what can be chosen here.
+    let crop = [1.31334, -0.0283, -1.31334, 0.0283];
+    let before = w.document().edit(|deck, slide| {
+        deck.set_crop(slide, id, crop);
+        deck.set_line(slide, id, LineChange::Color(Some(Color::BLACK)));
+        deck.set_line(slide, id, LineChange::Width(150.0));
+        deck.set_frame(slide, id, Frame { x: 500.0, y: 200.0, w: 180.0, h: 180.0, ..Frame::default() });
+        deck.clone()
+    });
+    w.document().mark_saved(before);
+    w.document().select(None);
+    w.click_at((590.0, 290.0));
+    assert_eq!(w.selected().id, id);
+    // Everything has room in the panel.
+    let heading = w.harness.get_by_label("Size and place").rect();
+    assert!(heading.left() > SIZE.x - quickslides::inspector::WIDTH, "{heading:?}");
+    w.shot("look_only");
+    // Going through the fields without typing anything.
+    for name in ["Left", "Right", "Width", "From left", "Angle"] {
+        w.click_field(name);
+        w.key(Modifiers::NONE, Key::Enter);
+    }
+    assert!(!w.document().is_changed());
+    assert_eq!(crop_of(&mut w), crop);
+
+    // The other sides stay as they are when one is changed.
+    w.click_field("Top");
+    w.write("10");
+    w.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(crop_of(&mut w), [crop[0], 0.1, crop[2], crop[3]]);
+    w.key(Modifiers::COMMAND, Key::Z);
+    assert_eq!(crop_of(&mut w), crop);
+
+    // All of it comes back, where the picture has been all the time.
+    w.press("Show all of it");
+    assert_eq!(crop_of(&mut w), [0.0; 4]);
+    let place = w.place();
+    assert!((place.x - (500.0 - 1.31334 * 180.0)).abs() < 0.1 && (place.w - 180.0).abs() < 0.1, "{place:?}");
+    w.shot("whole_picture");
+}
+
+fn crop_of(w: &mut Window) -> [f64; 4] {
+    let Body::Picture(picture, _) = w.selected().body else { panic!("not a picture") };
+    picture.crop
+}
+
+#[test]
+fn pictures_move_on_the_slide_and_while_presenting() {
+    let mut w = Window::with_new("moving");
+    w.press("New slide");
+    w.document().add_picture(&film(&[[250, 0, 0], [0, 0, 250]]), None, None);
+    let id = w.selected().id;
+    let place = frame(300.0, 300.0, 200.0, 100.0);
+    w.document().edit(|deck, slide| deck.set_frame(slide, id, place));
+    w.document().select(None);
+    let at = w.at(place.center());
+    watch(&mut w, at);
+    w.key(Modifiers::SHIFT, Key::F5);
+    let scale = SIZE.x / 960.0;
+    let at = pos2(400.0 * scale, (SIZE.y - 540.0 * scale) / 2.0 + 350.0 * scale);
+    watch(&mut w, at);
+}
+
+/// Waits until a place has been red and blue, and red again.
+fn watch(w: &mut Window, at: Pos2) {
+    for channel in [0, 2, 0] {
+        w.wait_for("the next color", |w| {
+            let image = w.harness.render().expect("the window can be drawn");
+            image.get_pixel(at.x as u32, at.y as u32).0[channel] > 200
+                && image.get_pixel(at.x as u32, at.y as u32).0[2 - channel] < 50
+        });
+    }
 }
 
 #[test]

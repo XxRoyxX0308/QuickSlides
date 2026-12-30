@@ -1,5 +1,6 @@
 //! Pictures: opening them, changing their colors, and keeping the ones in use.
 
+use crate::film::{self, Timing};
 use crate::metafile;
 use crate::style::Effects;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage, imageops};
@@ -8,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::{IntSize, Pixmap};
 
 /// Larger pictures are scaled down, as no screen shows more.
-const MAX_SIDE: u32 = 4096;
+pub const MAX_SIDE: u32 = 4096;
 /// How much memory pictures may take before the oldest are dropped.
 const MAX_BYTES: usize = 700 << 20;
 
@@ -23,6 +24,8 @@ pub struct Image {
     first: Pixmap,
     /// The file itself, if it can be shown without any changes.
     pub jpeg: Option<Arc<[u8]>>,
+    /// For pictures that move.
+    pub timing: Option<Arc<Timing>>,
 }
 
 impl Image {
@@ -36,14 +39,14 @@ impl Image {
         let first = premultiplied(pixels.into_rgba8())?;
         let natural = natural_size(file).unwrap_or((width as f64 * 0.75, height as f64 * 0.75));
         let jpeg = is_jpeg.then(|| file.clone());
-        Some(Image { width, height, natural, sizes: OnceLock::new(), first, jpeg })
+        Some(Image { width, height, natural, sizes: OnceLock::new(), first, jpeg, timing: None })
     }
 
     /// Wraps something that was drawn just now.
     pub fn from_pixels(first: Pixmap) -> Image {
         let (width, height) = (first.width(), first.height());
         let natural = (width as f64 * 0.75, height as f64 * 0.75);
-        Image { width, height, natural, sizes: OnceLock::new(), first, jpeg: None }
+        Image { width, height, natural, sizes: OnceLock::new(), first, jpeg: None, timing: None }
     }
 
     pub fn pixels(&self) -> &Pixmap {
@@ -140,18 +143,34 @@ pub fn open(file: &Arc<[u8]>, effects: &Effects) -> Option<Arc<Image>> {
     image
 }
 
+/// The same at a time in milliseconds, for pictures that move.
+pub fn open_at(file: &Arc<[u8]>, effects: &Effects, time: u32) -> Option<Arc<Image>> {
+    let first = open(file, effects)?;
+    let index = first.timing.as_ref().map_or(0, |timing| timing.at(time).0);
+    if index == 0 {
+        return Some(first);
+    }
+    let Some(frame) = film::frame(file, index) else { return Some(first) };
+    let image = changed(file, frame.into(), false, effects)?;
+    Some(Arc::new(Image { timing: first.timing.clone(), ..image }))
+}
+
 fn decode(file: &Arc<[u8]>, effects: &Effects) -> Option<Image> {
-    let (mut pixels, is_jpeg) = match read(file) {
+    let (pixels, is_jpeg) = match read(file) {
         Some(read) => read,
         None => (metafile::draw(file)?, false),
     };
+    let image = changed(file, pixels, is_jpeg, effects)?;
+    Some(Image { timing: Timing::read(file).map(Arc::new), ..image })
+}
+
+fn changed(file: &Arc<[u8]>, pixels: DynamicImage, is_jpeg: bool, effects: &Effects) -> Option<Image> {
     if *effects == Effects::default() {
         return Image::new(file, pixels, is_jpeg);
     }
     let mut rgba = pixels.into_rgba8();
     apply(&mut rgba, effects);
-    pixels = rgba.into();
-    Image::new(file, pixels, false)
+    Image::new(file, rgba.into(), false)
 }
 
 /// The second value is true for a JPEG that needs no turning.

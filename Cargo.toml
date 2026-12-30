@@ -11,6 +11,7 @@ cfb = "0.17.0"
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
 egui-phosphor = "0.15.0"
 flate2 = "1.1.11"
+gif = "0.14.2"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 krilla = { version = "0.8.2", default-features = false, features = ["raster-images"] }
 opener = { version = "0.9.0", features = ["reveal"] }

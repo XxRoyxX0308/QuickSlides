@@ -18,6 +18,7 @@ use eframe::egui::{
     StrokeKind, TextEdit, UiBuilder, vec2,
 };
 use egui_phosphor::regular as icon;
+use std::ops::RangeInclusive;
 
 pub const WIDTH: f32 = 292.0;
 /// Points in a centimeter.
@@ -102,10 +103,9 @@ impl Inspector {
                 let size = smaller.unwrap_or((style.size - 1.0).max(1.0));
                 document.change_letters(LetterChange::Size(size));
             }
-            let mut size = (style.size * 10.0).round() / 10.0;
-            let value = DragValue::new(&mut size).range(1.0..=1000.0).speed(0.3).max_decimals(1);
-            let value = ui.add_sized(vec2(58.0, 30.0), value).on_hover_text(t.size);
-            if value.changed() {
+            let mut size = style.size;
+            let field = number(ui, t.size, 58.0, &mut size, 1.0..=1000.0, 1, |edit| edit.speed(0.3));
+            if field.changed() {
                 document.change_letters(LetterChange::Size(size));
             }
             let plus = ui.add(Button::new(icon::PLUS).min_size(vec2(30.0, 30.0)));
@@ -204,12 +204,10 @@ impl Inspector {
                 Gap::Share(share) => share,
                 Gap::Points(points) => points / (style.size * 1.2).max(1.0),
             };
-            let value = DragValue::new(&mut share)
-                .range(0.5..=4.0)
-                .speed(0.01)
-                .max_decimals(2)
-                .prefix(format!("{}  ", icon::ARROWS_VERTICAL));
-            if ui.add_sized(vec2(68.0, 30.0), value).on_hover_text(t.line_spacing).changed() {
+            let field = number(ui, t.line_spacing, 68.0, &mut share, 0.5..=4.0, 2, |edit| {
+                edit.speed(0.01).prefix(format!("{}  ", icon::ARROWS_VERTICAL))
+            });
+            if field.changed() {
                 document.change_paragraphs(ParagraphChange::LineSpacing(share));
             }
         });
@@ -335,6 +333,29 @@ fn row<T>(ui: &mut egui::Ui, name: &str, add: impl FnOnce(&mut egui::Ui) -> T) -
         add(ui)
     })
     .inner
+}
+
+/// A field for a number. What the file says stays as it is until somebody changes it, even if it is
+/// more or less than this program offers.
+fn number(
+    ui: &mut egui::Ui,
+    name: &str,
+    width: f32,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    decimals: usize,
+    set_up: impl for<'a> FnOnce(DragValue<'a>) -> DragValue<'a>,
+) -> egui::Response {
+    let parts = 10f64.powi(decimals as i32);
+    let mut shown = (*value * parts).round() / parts;
+    let range = range.start().min(shown)..=range.end().max(shown);
+    let edit = set_up(DragValue::new(&mut shown).range(range).max_decimals(decimals));
+    let response = ui.add_sized(vec2(width, 30.0), edit);
+    if response.changed() {
+        *value = shown;
+    }
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(name));
+    response.on_hover_text(name)
 }
 
 fn to_screen(color: Color) -> Color32 {
@@ -537,8 +558,10 @@ fn look(ui: &mut egui::Ui, document: &mut Document, t: &'static Text) {
         }
         let Some(line) = &line else { return };
         let mut width = line.width;
-        let value = DragValue::new(&mut width).range(0.25..=100.0).speed(0.1).max_decimals(2).suffix(" pt");
-        if ui.add_sized(vec2(68.0, 30.0), value).on_hover_text(t.width).changed() {
+        let field = number(ui, t.width, 68.0, &mut width, 0.25..=100.0, 2, |edit| {
+            edit.speed(0.1).suffix(" pt")
+        });
+        if field.changed() {
             change(document, LineChange::Width(width));
         }
     });
@@ -550,7 +573,7 @@ fn look(ui: &mut egui::Ui, document: &mut Document, t: &'static Text) {
                 _ => 2,
             };
             for (index, value) in ["solid", "dash", "sysDot"].into_iter().enumerate() {
-                let button = toggle(ui, kind == index, "            ");
+                let button = toggle(ui, kind == index, "        ");
                 let (rect, name) = (button.rect.shrink2(vec2(8.0, 0.0)), t.dash_names[index]);
                 let ends = [rect.left_center(), rect.right_center()];
                 let stroke = Stroke::new(2.0, theme::INK);
@@ -593,18 +616,16 @@ fn picture(ui: &mut egui::Ui, document: &mut Document, t: &'static Text) -> Opti
         if ui.button(format!("{}  {}", icon::IMAGE, t.replace)).clicked() {
             request = Some(Request::ReplacePicture(id));
         }
-        let mut new = crop.map(|share| (share * 1000.0).round() / 10.0);
+        let mut new = crop.map(|share| share * 100.0);
         let mut is_new = false;
-        for (first, name) in [(0, t.crop), (1, "")] {
-            row(ui, name, |ui| {
-                for side in [first, first + 2] {
-                    let value = DragValue::new(&mut new[side])
-                        .range(0.0..=95.0)
-                        .speed(0.3)
-                        .max_decimals(1)
-                        .prefix(format!("{} ", t.sides[side]))
-                        .suffix("%");
-                    is_new |= ui.add_sized(vec2(78.0, 30.0), value).changed();
+        ui.label(RichText::new(t.crop).color(theme::INK_SOFT));
+        for sides in [[0, 2], [1, 3]] {
+            row(ui, &sides.map(|side| t.sides[side]).join(" / "), |ui| {
+                for side in sides {
+                    let field = number(ui, t.sides[side], 78.0, &mut new[side], 0.0..=95.0, 1, |edit| {
+                        edit.speed(0.3).suffix("%")
+                    });
+                    is_new |= field.changed();
                 }
             });
         }
@@ -614,7 +635,11 @@ fn picture(ui: &mut egui::Ui, document: &mut Document, t: &'static Text) -> Opti
             (new, is_new) = ([0.0; 4], true);
         }
         if is_new {
-            let new = handles::limited_crop(new.map(|percent| percent / 100.0), crop);
+            // The other sides stay exactly as they were.
+            let new = [0, 1, 2, 3].map(|side| {
+                if new[side] == crop[side] * 100.0 { crop[side] } else { new[side] / 100.0 }
+            });
+            let new = handles::limited_crop(new, crop);
             document.change(|deck, slide| {
                 if let Some(frame) = deck.scene(slide).place(id) {
                     deck.set_crop(slide, id, new);
@@ -699,9 +724,11 @@ fn place(ui: &mut egui::Ui, document: &mut Document, t: &'static Text) {
         let mut new = frame;
         let mut is_new = false;
         let mut value = |ui: &mut egui::Ui, value: &mut f64, name: &str, low: f64| {
-            let mut cm = (*value / CM * 100.0).round() / 100.0;
-            let edit = DragValue::new(&mut cm).range(low..=500.0).speed(0.05).max_decimals(2).suffix(" cm");
-            if ui.add_sized(vec2(84.0, 30.0), edit).on_hover_text(name).changed() {
+            let mut cm = *value / CM;
+            let field = number(ui, name, 84.0, &mut cm, low..=500.0, 2, |edit| {
+                edit.speed(0.05).suffix(" cm")
+            });
+            if field.changed() {
                 *value = cm * CM;
                 is_new = true;
             }
@@ -712,8 +739,10 @@ fn place(ui: &mut egui::Ui, document: &mut Document, t: &'static Text) {
         row(ui, t.place_height, |ui| value(ui, &mut new.h, t.place_height, 0.0));
         if can_turn {
             row(ui, t.angle, |ui| {
-                let edit = DragValue::new(&mut new.turn).range(-360.0..=360.0).speed(0.5).suffix("°");
-                is_new |= ui.add_sized(vec2(84.0, 30.0), edit.max_decimals(1)).changed();
+                let field = number(ui, t.angle, 84.0, &mut new.turn, -360.0..=360.0, 1, |edit| {
+                    edit.speed(0.5).suffix("°")
+                });
+                is_new |= field.changed();
             });
         }
         if is_new {

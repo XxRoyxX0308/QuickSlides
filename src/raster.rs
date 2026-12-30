@@ -2,6 +2,7 @@
 
 use crate::canvas::{Area, Canvas, Letters, Paint};
 use crate::colors::Color;
+use crate::film::Timing;
 use crate::images::Image;
 use parley::FontData;
 use skrifa::color::{Brush, ColorPainter, CompositeMode};
@@ -14,18 +15,50 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tiny_skia::{
     FillRule, FilterQuality, GradientStop, LineCap, LinearGradient, Mask, Path, PathBuilder,
-    Pixmap, PixmapPaint, Point, RadialGradient, Shader, SpreadMode, Stroke, Transform,
+    Pixmap, PixmapPaint, Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
 };
 
 pub struct Raster {
     pub pixels: Pixmap,
     clips: Vec<Mask>,
+    /// The bounds of the clips, or `None` for one that leaves nothing.
+    bounds: Vec<Option<Rect>>,
+    /// Where something moves.
+    pub moving: Vec<Moving>,
+}
+
+/// A place with a picture that moves, in pixels.
+#[derive(Clone, Debug)]
+pub struct Moving {
+    pub place: Rect,
+    pub timing: Arc<Timing>,
 }
 
 impl Raster {
     pub fn new(width: u32, height: u32) -> Raster {
         let pixels = Pixmap::new(width.max(1), height.max(1)).expect("the size is not zero");
-        Raster { pixels, clips: Vec::new() }
+        Raster { pixels, clips: Vec::new(), bounds: Vec::new(), moving: Vec::new() }
+    }
+
+    /// The part of an area that can be seen.
+    fn seen(&self, area: Rect) -> Option<Rect> {
+        let all = Rect::from_xywh(0.0, 0.0, self.pixels.width() as f32, self.pixels.height() as f32)?;
+        let area = area.intersect(&all)?;
+        self.bounds.last().map_or(Some(area), |clip| area.intersect(&(*clip)?))
+    }
+
+    fn note_moving(&mut self, timing: &Arc<Timing>, area: Area, at: Transform) {
+        let place = area.path().and_then(|path| path.transform(at));
+        let Some(mut place) = place.and_then(|path| self.seen(path.bounds())) else { return };
+        // Tiles of the same picture are one place.
+        self.moving.retain(|known| {
+            let is_one = Arc::ptr_eq(&known.timing, timing) && known.place.intersect(&place).is_some();
+            if is_one {
+                place = place.join(&known.place).unwrap_or(place);
+            }
+            !is_one
+        });
+        self.moving.push(Moving { place, timing: timing.clone() });
     }
 }
 
@@ -78,6 +111,9 @@ impl Canvas for Raster {
     }
 
     fn image(&mut self, image: &Arc<Image>, area: Area, at: Transform) {
+        if let Some(timing) = &image.timing {
+            self.note_moving(timing, area, at);
+        }
         let (sx, _) = at.get_scale();
         let pixels = image.at_scale(area.w.abs() * sx);
         let (w, h) = (pixels.width() as f32, pixels.height() as f32);
@@ -140,10 +176,13 @@ impl Canvas for Raster {
             }
         };
         self.clips.push(mask);
+        let bounds = path.clone().transform(at).and_then(|path| self.seen(path.bounds()));
+        self.bounds.push(bounds);
     }
 
     fn unclip(&mut self) {
         self.clips.pop();
+        self.bounds.pop();
     }
 }
 

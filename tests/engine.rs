@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{frame, new_deck, picture, reopen};
+use common::{film, frame, new_deck, picture, reopen};
 use quickslides::blank::{self, DESIGNS};
 use quickslides::canvas::{Area, Canvas, Letters, Paint};
 use quickslides::colors::Color;
@@ -278,6 +278,43 @@ fn pictures_can_be_added_cropped_and_replaced() {
     assert_eq!(deck.description(0, same), "");
     assert_eq!(deck.package.names().filter(|n| n.contains("media")).count(), 2);
     keep(&deck, "pictures");
+}
+
+#[test]
+fn some_pictures_move() {
+    let mut deck = new_deck();
+    let new = film(&[[250, 0, 0], [0, 0, 250]]);
+    let id = deck.add_picture(0, &new, frame(100.0, 100.0, 200.0, 100.0));
+    deck.set_frame(0, id, Frame { turn: 30.0, ..frame(100.0, 100.0, 200.0, 100.0) });
+    let deck = &mut reopen(&deck);
+    // All frames are still in the file.
+    let media = deck.package.names().find(|name| name.ends_with(".gif")).unwrap().to_owned();
+    assert_eq!(deck.package.bytes(&media).unwrap()[..], new.bytes);
+
+    let draw = |deck: &Deck, time, part| {
+        render::View { width: 480, time, part, ..Default::default() }.picture(&deck.package, &deck.scene(0))
+    };
+    let (first, moving) = draw(deck, 0, None);
+    let (second, _) = draw(deck, 150, None);
+    let color = |pixels: &tiny_skia::Pixmap| pixels.pixel(100, 75).unwrap().demultiply();
+    assert!(color(&first).red() > 200 && color(&second).blue() > 200);
+    assert_eq!(first.data(), draw(deck, 200, None).0.data());
+    // Only a part of the slide is drawn again, and it fits in exactly.
+    let [moving] = &moving[..] else { panic!("{moving:?}") };
+    let area = moving.place.round_out().unwrap();
+    assert!(area.width() < 130 && area.height() < 100, "{area:?}");
+    let part = [area.x() as u32, area.y() as u32, area.width(), area.height()];
+    let (again, _) = draw(deck, 150, Some(part));
+    for y in 0..first.height() {
+        for x in 0..first.width() {
+            let (left, top) = (x.wrapping_sub(part[0]), y.wrapping_sub(part[1]));
+            let new = if left < part[2] && top < part[3] { again.pixel(left, top) } else { first.pixel(x, y) };
+            assert_eq!(new, second.pixel(x, y), "{x} {y}");
+        }
+    }
+    // Nothing moves where nothing can be seen.
+    deck.set_crop(0, id, [1.3, 0.0, -1.3, 0.0]);
+    assert!(draw(deck, 0, None).1.is_empty());
 }
 
 #[test]

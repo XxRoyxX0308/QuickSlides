@@ -657,6 +657,7 @@ impl Stage {
             Some(picture) => {
                 let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                 painter.image(picture, view.rect, all, Color32::WHITE);
+                pictures.play(&painter, Place::Stage, &document.deck, document.slide(), view.rect);
             }
             None => {
                 painter.rect_filled(view.rect, 0, Color32::WHITE);

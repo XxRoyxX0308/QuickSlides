@@ -87,7 +87,8 @@ click on a link opens it. Type a number and press `Enter` to jump to that slide.
 
 ## What it cannot do
 
-- Play animations, transitions, videos and sounds. They stay in the file.
+- Play animations, transitions, videos and sounds. They stay in the file. GIF pictures
+  do move, but not in exported files.
 - Change the numbers of a chart, or a SmartArt drawing. Both are shown, and can be
   moved and resized.
 - Show 3D, reflections and glow

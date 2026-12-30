@@ -1,12 +1,14 @@
 //! Draws slides in the background, so that the window never waits for them.
 
 use crate::deck::Deck;
-use crate::render::{self, Prompts};
+use crate::film::Timing;
+use crate::render::{Prompts, View};
 use crate::xml::Element;
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui::{self, Color32, ColorImage, Rect, TextureHandle, TextureOptions, pos2, vec2};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 const WORKERS: usize = 3;
 
@@ -52,6 +54,31 @@ struct Work {
     place: Place,
     key: Key,
     deck: Deck,
+    /// For pictures that move, in milliseconds.
+    time: u32,
+    /// Only one of the places where something moves: its number, and where it is.
+    part: Option<(usize, [u32; 4])>,
+}
+
+/// What comes out of it.
+struct Drawn {
+    place: Place,
+    key: Key,
+    image: ColorImage,
+    time: u32,
+    part: Option<usize>,
+    parts: Vec<Part>,
+}
+
+/// A place on a slide where something moves. It is drawn on its own, over the whole slide.
+struct Part {
+    /// Left, top, width and height in pixels.
+    area: [u32; 4],
+    timing: Arc<Timing>,
+    texture: Option<TextureHandle>,
+    /// The time that is shown, or being drawn.
+    time: u32,
+    is_done: bool,
 }
 
 #[derive(Default)]
@@ -67,13 +94,18 @@ struct Entry {
     key: Key,
     texture: Option<TextureHandle>,
     is_done: bool,
+    /// The size of the picture in pixels.
+    size: [usize; 2],
+    parts: Vec<Part>,
 }
 
 pub struct Pictures {
     ctx: egui::Context,
     queue: Shared,
-    results: Receiver<(Place, Key, ColorImage)>,
+    results: Receiver<Drawn>,
     entries: HashMap<Place, Entry>,
+    /// What is playing: where, which slide, and since when.
+    playing: Option<(Place, u32, f64)>,
 }
 
 impl Pictures {
@@ -84,7 +116,7 @@ impl Pictures {
             let (queue, sender, ctx) = (queue.clone(), sender.clone(), ctx.clone());
             std::thread::spawn(move || draw_all(&queue, &sender, &ctx));
         }
-        Pictures { ctx: ctx.clone(), queue, results, entries: HashMap::new() }
+        Pictures { ctx: ctx.clone(), queue, results, entries: HashMap::new(), playing: None }
     }
 
     /// The best picture there is right now. If it is not the right one, that is made next.
@@ -101,32 +133,94 @@ impl Pictures {
         let key = Key { slide, rels, index, width: width.clamp(16, 8192), prompts };
         let is_known = self.entries.get(&place).is_some_and(|entry| entry.key == key);
         if !is_known {
-            let old = self.entries.remove(&place);
-            let texture = old.and_then(|entry| entry.texture);
-            self.entries.insert(place, Entry { key: key.clone(), texture, is_done: false });
+            // While a slide is being changed, what moves on it goes on.
+            let time = self.time(place, deck.id(index));
+            let entry = self.entries.entry(place).or_insert_with(|| Entry {
+                key: key.clone(),
+                texture: None,
+                is_done: false,
+                size: [1, 1],
+                parts: Vec::new(),
+            });
+            (entry.key, entry.is_done) = (key.clone(), false);
             let (queue, bell) = &*self.queue;
             let mut queue = queue.lock().unwrap();
             // Nobody needs the older version any more.
             queue.work.retain(|work| work.place != place);
-            queue.work.push(Work { place, key, deck: deck.clone() });
+            queue.work.push(Work { place, key, deck: deck.clone(), time, part: None });
             bell.notify_one();
         }
         self.entries.get(&place)?.texture.as_ref().map(TextureHandle::id)
     }
 
-    fn receive(&mut self) {
-        while let Ok((place, key, image)) = self.results.try_recv() {
-            let Some(entry) = self.entries.get_mut(&place) else { continue };
-            // An older version is still better than nothing while the new one is on its way.
-            entry.is_done |= entry.key == key;
-            if entry.key != key && entry.is_done {
-                continue;
+    /// How long a slide has been playing, in milliseconds.
+    fn time(&self, place: Place, slide: u32) -> u32 {
+        let now = self.ctx.input(|i| i.time);
+        let start = self.playing.filter(|playing| (playing.0, playing.1) == (place, slide));
+        start.map_or(0, |(.., start)| ((now - start) * 1000.0) as u32)
+    }
+
+    /// Lets the pictures on a slide move, on top of the slide in this frame. They begin when
+    /// another slide has been shown before.
+    pub fn play(&mut self, painter: &egui::Painter, place: Place, deck: &Deck, index: usize, frame: Rect) {
+        let slide = deck.id(index);
+        if self.playing.is_none_or(|playing| (playing.0, playing.1) != (place, slide)) {
+            self.playing = Some((place, slide, self.ctx.input(|i| i.time)));
+        }
+        let now = self.time(place, slide);
+        let Some(entry) = self.entries.get_mut(&place) else { return };
+        let scale = frame.size() / vec2(entry.size[0] as f32, entry.size[1] as f32);
+        for (number, part) in entry.parts.iter_mut().enumerate() {
+            if let Some(texture) = &part.texture {
+                let [left, top, width, height] = part.area.map(|v| v as f32);
+                let area = Rect::from_min_size(
+                    frame.min + vec2(left, top) * scale,
+                    vec2(width, height) * scale,
+                );
+                let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                painter.image(texture.id(), area, all, Color32::WHITE);
             }
-            match &mut entry.texture {
+            let (wanted, next) = part.timing.at(now);
+            if let Some(next) = next {
+                self.ctx.request_repaint_after(Duration::from_millis((next - now) as u64));
+            }
+            // One after the other: a slow computer leaves some out.
+            if entry.is_done && part.is_done && part.timing.at(part.time).0 != wanted {
+                (part.time, part.is_done) = (now, false);
+                let (key, deck, part) = (entry.key.clone(), deck.clone(), Some((number, part.area)));
+                let (queue, bell) = &*self.queue;
+                queue.lock().unwrap().work.push(Work { place, key, deck, time: now, part });
+                bell.notify_one();
+            }
+        }
+    }
+
+    fn receive(&mut self) {
+        while let Ok(Drawn { place, key, image, time, part, parts }) = self.results.try_recv() {
+            let Some(entry) = self.entries.get_mut(&place) else { continue };
+            let is_current = entry.key == key;
+            let texture = match part {
+                Some(number) => {
+                    let part = entry.parts.get_mut(number).filter(|part| part.time == time);
+                    let Some(part) = part.filter(|_| is_current) else { continue };
+                    part.is_done = true;
+                    &mut part.texture
+                }
+                None => {
+                    // An older version is still better than nothing while the new one is on its way.
+                    if !is_current && entry.is_done {
+                        continue;
+                    }
+                    entry.is_done |= is_current;
+                    (entry.size, entry.parts) = (image.resolution(), parts);
+                    &mut entry.texture
+                }
+            };
+            match texture {
                 Some(texture) => texture.set(image, TextureOptions::LINEAR),
                 None => {
                     let name = format!("{place:?}");
-                    entry.texture = Some(self.ctx.load_texture(name, image, TextureOptions::LINEAR));
+                    *texture = Some(self.ctx.load_texture(name, image, TextureOptions::LINEAR));
                 }
             }
         }
@@ -136,6 +230,7 @@ impl Pictures {
     pub fn clear(&mut self) {
         self.queue.0.lock().unwrap().work.clear();
         self.entries.clear();
+        self.playing = None;
     }
 
     /// Forgets all large pictures except the ones of these slides.
@@ -160,7 +255,7 @@ impl Drop for Pictures {
     }
 }
 
-fn draw_all(shared: &Shared, sender: &Sender<(Place, Key, ColorImage)>, ctx: &egui::Context) {
+fn draw_all(shared: &Shared, sender: &Sender<Drawn>, ctx: &egui::Context) {
     let (queue, bell) = &**shared;
     loop {
         let work = {
@@ -178,21 +273,30 @@ fn draw_all(shared: &Shared, sender: &Sender<(Place, Key, ColorImage)>, ctx: &eg
                 queue = bell.wait(queue).unwrap();
             }
         };
-        let Work { place, key, deck } = work;
+        let Work { place, key, deck, time, part } = work;
         let draw = || {
             let scene = deck.scene(key.index);
-            render::picture_with(&deck.package, &scene, key.width, key.prompts)
+            let area = part.map(|part| part.1);
+            let view = View { width: key.width, prompts: key.prompts, time, part: area };
+            view.picture(&deck.package, &scene)
         };
         // A slide that cannot be drawn must not take the whole program down.
-        let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw));
-        let image = match pixels {
-            Ok(pixels) => {
+        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw));
+        let (image, moving) = match drawn {
+            Ok((pixels, moving)) => {
                 let size = [pixels.width() as usize, pixels.height() as usize];
-                ColorImage::from_rgba_premultiplied(size, pixels.data())
+                (ColorImage::from_rgba_premultiplied(size, pixels.data()), moving)
             }
-            Err(_) => ColorImage::filled([16, 9], egui::Color32::WHITE),
+            Err(_) => (ColorImage::filled([16, 9], Color32::WHITE), Vec::new()),
         };
-        if sender.send((place, key, image)).is_err() {
+        let parts = moving.into_iter().filter_map(|moving| {
+            let area = moving.place.round_out()?;
+            let [left, top] = [area.left(), area.top()].map(|v| v.max(0) as u32);
+            let area = [left, top, area.width(), area.height()];
+            Some(Part { area, timing: moving.timing, texture: None, time, is_done: true })
+        });
+        let (parts, part) = (parts.collect(), part.map(|part| part.0));
+        if sender.send(Drawn { place, key, image, time, part, parts }).is_err() {
             return;
         }
         ctx.request_repaint();

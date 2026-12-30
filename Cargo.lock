@@ -2813,6 +2813,7 @@ dependencies = [
  "egui-phosphor",
  "egui_kittest",
  "flate2",
+ "gif",
  "image",
  "krilla",
  "opener",

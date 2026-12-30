@@ -4,7 +4,7 @@ use crate::canvas::{Area, Canvas, Links, Paint};
 use crate::colors::Color;
 use crate::images;
 use crate::package::Package;
-use crate::raster::{self, Raster};
+use crate::raster::{self, Moving, Raster};
 use crate::scene::{Body, Scene, Shape};
 use crate::shapes::Tone;
 use crate::style::{Cap, Fill, Gradient, GradientForm, Join, Line, LineEnd, Picture, Tip};
@@ -27,23 +27,37 @@ pub struct Prompts {
 
 /// Draws the slide with this width in pixels.
 pub fn picture(package: &Package, scene: &Scene, width: u32) -> Pixmap {
-    picture_with(package, scene, width, None)
+    View { width, ..View::default() }.picture(package, scene).0
 }
 
-/// The same while editing: with a frame around empty text boxes, and with prompts in all empty
-/// placeholders except the one with the id.
-pub fn picture_with(
-    package: &Package,
-    scene: &Scene,
-    width: u32,
-    prompts: Option<(Prompts, Option<u32>)>,
-) -> Pixmap {
-    let scale = width as f64 / scene.width.max(1.0);
-    let mut raster = Raster::new(width, (scene.height * scale).round() as u32);
-    raster.pixels.fill(tiny_skia::Color::WHITE);
-    let at = Transform::from_scale(scale as f32, scale as f32);
-    Painter { package, canvas: &mut raster, prompts, scale: scale as f32 }.slide(scene, at);
-    raster.pixels
+/// How the window shows a slide.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct View {
+    /// The width of the whole slide in pixels.
+    pub width: u32,
+    /// While editing: a frame around empty text boxes, and prompts in all empty placeholders
+    /// except the one with the id.
+    pub prompts: Option<(Prompts, Option<u32>)>,
+    /// For pictures that move, in milliseconds.
+    pub time: u32,
+    /// Only this part: left, top, width and height in pixels.
+    pub part: Option<[u32; 4]>,
+}
+
+impl View {
+    /// Draws the slide, and says where something moves.
+    pub fn picture(&self, package: &Package, scene: &Scene) -> (Pixmap, Vec<Moving>) {
+        let scale = self.width as f64 / scene.width.max(1.0);
+        let all = [0, 0, self.width, (scene.height * scale).round() as u32];
+        let [left, top, width, height] = self.part.unwrap_or(all);
+        let mut raster = Raster::new(width, height);
+        raster.pixels.fill(tiny_skia::Color::WHITE);
+        let scale = scale as f32;
+        let at = Transform::from_scale(scale, scale).post_translate(-(left as f32), -(top as f32));
+        let (prompts, time) = (self.prompts, self.time);
+        Painter { package, canvas: &mut raster, prompts, scale, time }.slide(scene, at);
+        (raster.pixels, raster.moving)
+    }
 }
 
 fn draw_prompt(shape: &Shape, prompts: Prompts, is_quiet: bool, scale: f32, canvas: &mut dyn Canvas, at: Transform) {
@@ -76,7 +90,7 @@ fn draw_prompt(shape: &Shape, prompts: Prompts, is_quiet: bool, scale: f32, canv
 
 /// Draws a slide in points. Empty placeholders stay invisible.
 pub fn draw(package: &Package, scene: &Scene, canvas: &mut dyn Canvas, at: Transform) {
-    Painter { package, canvas, prompts: None, scale: 1.0 }.slide(scene, at);
+    Painter { package, canvas, prompts: None, scale: 1.0, time: 0 }.slide(scene, at);
 }
 
 struct Painter<'a> {
@@ -86,6 +100,8 @@ struct Painter<'a> {
     prompts: Option<(Prompts, Option<u32>)>,
     /// Pixels per point.
     scale: f32,
+    /// For pictures that move, in milliseconds.
+    time: u32,
 }
 
 impl Painter<'_> {
@@ -205,7 +221,7 @@ impl Painter<'_> {
     /// Draws a picture into an area. Whatever is cut off lies outside of it.
     fn put_picture(&mut self, picture: &Picture, area: Area, at: Transform) {
         let Some(bytes) = self.package.bytes(&picture.part) else { return };
-        let Some(image) = images::open(&bytes, &picture.effects) else {
+        let Some(image) = images::open_at(&bytes, &picture.effects, self.time) else {
             if let Some(path) = area.path() {
                 let gray = Paint::Solid(Color { a: 0.2, ..Color::rgb(0x80, 0x80, 0x80) });
                 self.canvas.fill(&path, &gray, FillRule::Winding, at);
