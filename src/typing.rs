@@ -370,7 +370,10 @@ fn apply(style: &mut Element, change: &LetterChange) {
     match change {
         LetterChange::Bold(on) => style.set("b", flag(*on)),
         LetterChange::Italic(on) => style.set("i", flag(*on)),
-        LetterChange::Underline(on) => style.set("u", if *on { "sng" } else { "none" }),
+        LetterChange::Underline(on) => {
+            style.set("u", if *on { "sng" } else { "none" });
+            show_line(style);
+        }
         LetterChange::Strike(on) => style.set("strike", if *on { "sngStrike" } else { "noStrike" }),
         LetterChange::Size(size) => {
             style.set("sz", (size.clamp(1.0, 4000.0) * 100.0).round() as i64);
@@ -421,20 +424,39 @@ fn apply(style: &mut Element, change: &LetterChange) {
             });
         }
         LetterChange::Link(None) => {
-            // The line below it belongs to the link.
+            // The line below it and the color for links belong to the link.
             if style.child("a:hlinkClick").is_some() {
                 style.remove("a:hlinkClick");
                 style.unset("u");
+                if style.at(&["a:solidFill", "a:schemeClr"]).is_some_and(|c| c.attr("val") == Some("hlink")) {
+                    style.remove("a:solidFill");
+                }
             }
         }
         LetterChange::Link(Some(id)) => {
             let mut link = Element::new("a:hlinkClick").with("r:id", id);
-            if style.elements().any(|e| FILLS.contains(&e.name.as_str())) {
-                keep_color(&mut link);
+            let fill = style.elements().find(|e| FILLS.contains(&e.name.as_str()));
+            let is_plain = |e: &Element| e.child("a:schemeClr").is_some_and(|c| c.attr("val") == Some("hlink"));
+            match fill {
+                Some(fill) if !is_plain(fill) => keep_color(&mut link),
+                Some(_) => {}
+                // PowerPoint gives links this color by itself, but Google Slides wants to be told.
+                None => {
+                    let color = Element::new("a:schemeClr").with("val", "hlink");
+                    style.put(Element::new("a:solidFill").add(color), &RUN_ORDER);
+                }
             }
             style.put(link, &RUN_ORDER);
             style.set("u", "sng");
+            show_line(style);
         }
+    }
+}
+
+/// Google Slides hides the line below a link by giving it no fill.
+fn show_line(style: &mut Element) {
+    if style.at(&["a:uFill", "a:noFill"]).is_some() {
+        style.remove("a:uFill");
     }
 }
 

@@ -20,6 +20,8 @@ pub struct Words {
     pub columns: usize,
     pub column_gap: f64,
     pub fit: Fit,
+    /// Google Slides sets lines in its own way, and its files should look the same here.
+    pub is_google: bool,
 }
 
 impl Words {
@@ -167,6 +169,7 @@ pub struct Styles<'a> {
     /// The `a:bodyPr` of the shape, and those it is based on.
     pub bodies: Vec<&'a Element>,
     pub slide_number: usize,
+    pub is_google: bool,
 }
 
 const LEVELS: [&str; 9] = [
@@ -215,6 +218,7 @@ impl<'a> Styles<'a> {
             columns: attr("numCol").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 16),
             column_gap: number("spcCol", 0.0),
             fit: fit.unwrap_or(Fit::None),
+            is_google: self.is_google,
         }
     }
 
@@ -356,10 +360,12 @@ impl<'a> Texts<'a, '_> {
         let link = own.and_then(|e| e.child("a:hlinkClick"));
         let link = link.and_then(|e| look.rel(e.attr("r:id")?)).filter(|rel| rel.is_outside);
         // What the file says about the letters of a link counts. Only links without a look of their
-        // own get the one that the design has for links.
-        let keeps_color = own
-            .and_then(|e| e.child("a:hlinkClick")?.find("hlinkClr")?.attr("val"))
-            .is_some_and(|value| value == "tx");
+        // own get the one that the design has for links. Google Slides always says how links look.
+        let is_google = self.styles.is_google;
+        let keeps_color = is_google
+            || own
+                .and_then(|e| e.child("a:hlinkClick")?.find("hlinkClr")?.attr("val"))
+                .is_some_and(|value| value == "tx");
         let has_color = own.is_some_and(|e| look.fill_in(e).is_some());
         let color = link.filter(|_| !keeps_color && !has_color).and_then(|_| look.palette.named("hlink"));
         let color = color
@@ -391,13 +397,16 @@ impl<'a> Texts<'a, '_> {
             own.or_else(|| rest.iter().find_map(|e| e.flag(name))).unwrap_or(false)
         };
         let size = attr("sz").and_then(|v| v.parse::<f64>().ok()).unwrap_or(1800.0) / 100.0;
+        // A line without a fill cannot be seen.
+        let hides_line = own.is_some_and(|e| e.at(&["a:uFill", "a:noFill"]).is_some());
         Style {
             size: size.clamp(1.0, 4000.0),
             bold: flag("b", self.styles.bold),
             italic: flag("i", self.styles.italic),
             underline: match own.and_then(|e| e.attr("u")) {
+                _ if hides_line => false,
                 // PowerPoint underlines its links, also in other colors.
-                None if link.is_some() && (keeps_color || !has_color) => true,
+                None if link.is_some() && !is_google && (keeps_color || !has_color) => true,
                 _ => attr("u").is_some_and(|u| u != "none"),
             },
             strike: attr("strike").is_some_and(|s| s != "noStrike"),

@@ -294,6 +294,7 @@ struct Reader<'a> {
     presentation: Option<&'a Element>,
     table_styles: Option<&'a Element>,
     slide_number: usize,
+    is_google: bool,
 }
 
 /// Reads one slide, layout or master.
@@ -329,12 +330,14 @@ pub fn read(package: &Package, main: &str, slide: &str, number: usize, size: (f6
     ];
     scene.colors = DESIGN.iter().filter_map(|name| layers[0].look.palette.named(name)).collect();
     let table_styles = package.related(main, "tableStyles").and_then(|part| package.xml(&part));
+    let is_google = layers.last().is_some_and(|master| is_from_google(package, master.root));
     let reader = Reader {
         package,
         layers,
         presentation: package.xml(main),
         table_styles,
         slide_number: number,
+        is_google,
     };
 
     scene.background = reader.background();
@@ -353,6 +356,17 @@ pub fn read(package: &Package, main: &str, slide: &str, number: usize, size: (f6
         }
     }
     scene
+}
+
+/// Google Slides names everything on a master after itself, and does not say which program has made
+/// the file. Others do when they save it, and set text their own way.
+fn is_from_google(package: &Package, master: &Element) -> bool {
+    if package.related("", "extended-properties").is_some() {
+        return false;
+    }
+    let shapes = master.at(&["p:cSld", "p:spTree"]).into_iter().flat_map(Element::elements);
+    let mut names = shapes.filter_map(|shape| identity(shape)?.attr("name"));
+    names.any(|name| name.starts_with("Google Shape;"))
 }
 
 /// A child by its name without prefix, as drawings in other parts use other prefixes.
@@ -598,6 +612,7 @@ impl<'a> Reader<'a> {
             bodies: bodies.iter().filter_map(|b| b.child("a:bodyPr")).collect(),
             // Slides show their number, and layouts the text that stands for it.
             slide_number: if layer == 0 || shape.placeholder.is_none() { self.slide_number } else { 0 },
+            is_google: self.is_google,
         };
         shape.text_turn = body.child("a:bodyPr").map_or(0.0, turn_of);
         shape.words = Some(styles.words(body));
@@ -663,6 +678,7 @@ impl<'a> Reader<'a> {
                 italic: None,
                 bodies: Vec::new(),
                 slide_number: self.slide_number,
+                is_google: self.is_google,
             };
             shape.body = Body::Table(table::read(table, &styles, self.table_styles));
         } else if let Some(chart) = data.elements().find(|e| e.name == "c:chart") {

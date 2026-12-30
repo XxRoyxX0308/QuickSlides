@@ -15,7 +15,7 @@ use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
 use krilla::paint::{self, Fill, SpreadMethod, Stop};
 use krilla::surface::Surface;
-use krilla::text::{Font, GlyphId, KrillaGlyph};
+use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 use krilla::{Data, Document};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -167,14 +167,12 @@ impl PdfCanvas<'_, '_> {
     }
 
     fn font(&mut self, letters: &Letters) -> Option<Font> {
-        // Letters of fonts with adjustable weight are drawn as shapes instead.
-        if letters.coords.iter().any(|c| *c != 0) {
-            return None;
-        }
-        let key = (letters.font.data.id(), letters.font.index, Vec::new());
+        let key = (letters.font.data.id(), letters.font.index, letters.coords.to_vec());
+        let axes: Vec<(Tag, f32)> =
+            letters.axes.iter().map(|(name, value)| (Tag::new(name), *value)).collect();
         let open = || {
             let (data, _) = letters.font.data.clone().into_raw_parts();
-            Font::new(data.into(), letters.font.index)
+            Font::new_variable(data.into(), letters.font.index, &axes)
         };
         self.shared.fonts.entry(key).or_insert_with(open).clone()
     }

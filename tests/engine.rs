@@ -651,6 +651,86 @@ fn links_look_like_the_file_says() {
     keep(&deck, "links");
 }
 
+/// Takes note of the letters of each line and where its baseline is.
+struct Lines(Vec<(f32, String)>);
+
+impl Canvas for Lines {
+    fn fill(&mut self, _: &tiny_skia::Path, _: &Paint, _: tiny_skia::FillRule, _: Transform) {}
+    fn stroke(&mut self, _: &tiny_skia::Path, _: &Paint, _: &tiny_skia::Stroke, _: Transform) {}
+    fn image(&mut self, _: &Arc<Image>, _: Area, _: Transform) {}
+    fn letters(&mut self, letters: &Letters, at: Transform) {
+        let (Some(first), Some(last)) = (letters.glyphs.first(), letters.glyphs.last()) else { return };
+        let text = letters.text[first.range.start..last.range.end].trim();
+        let y = first.y + at.ty;
+        match self.0.last_mut().filter(|line| line.0 == y) {
+            Some(line) => line.1.push_str(text),
+            None => self.0.push((y, text.to_owned())),
+        }
+    }
+    fn clip(&mut self, _: &tiny_skia::Path, _: tiny_skia::FillRule, _: Transform) {}
+    fn unclip(&mut self) {}
+}
+
+#[test]
+fn files_from_google_look_like_there() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(50.0, 100.0, 200.0, 40.0), 28.0);
+    let part = deck.part(0).to_owned();
+    let rel = deck.package.relate_outside(&part, "hyperlink", "https://example.com/");
+    // An address breaks where the line is full, and the first paragraph has space above it.
+    let text = format!(
+        r#"<a:p><a:pPr><a:lnSpc><a:spcPct val="115000"/></a:lnSpc><a:spcBef><a:spcPts val="900"/></a:spcBef></a:pPr><a:r><a:rPr sz="2800"><a:latin typeface="Arial"/></a:rPr><a:t>aaaaaa?aaaaaaaa</a:t></a:r></a:p><a:p><a:pPr><a:spcBef><a:spcPts val="1000"/></a:spcBef></a:pPr><a:r><a:rPr sz="2800"><a:uFill><a:noFill/></a:uFill><a:latin typeface="Times New Roman"/><a:hlinkClick r:id="{rel}"/></a:rPr><a:t>b&#x4E2D;</a:t></a:r></a:p>"#,
+    );
+    deck.change_text(0, shape(id), |body| {
+        body.remove("a:p");
+        let paragraphs = build(&format!("<a:txBody>{text}</a:txBody>"));
+        body.children.extend(paragraphs.children);
+    });
+    let lines = |deck: &Deck| {
+        let mut lines = Lines(Vec::new());
+        render::draw(&deck.package, &reopen(deck).scene(0), &mut lines, Transform::identity());
+        lines.0
+    };
+    let usual = lines(&deck);
+    assert_eq!(usual[0].1, "aaaaaa?");
+
+    // Files from Google Slides have these names, and do not say which program they come from.
+    let master = deck.package.names().find(|name| name.ends_with("slideMaster1.xml")).unwrap().to_owned();
+    let tree = deck.package.xml_mut(&master).unwrap().child_mut("p:cSld").unwrap();
+    let named = r#"<p:sp><p:nvSpPr><p:cNvPr id="99" name="Google Shape;6;p1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>"#;
+    tree.child_mut("p:spTree").unwrap().push(build(named));
+    assert_eq!(lines(&deck), usual);
+    let app = deck.package.rels("").into_iter().find(|rel| rel.kind == "extended-properties").unwrap();
+    deck.package.remove_rel("", &app.id);
+    let google = lines(&deck);
+    assert!(google[0].1.starts_with("aaaaaa?aaa"), "{google:?}");
+    // The box has a margin of 3.6 points at the top. A line has 28 * 1.2 * 1.15 points, which are 52
+    // pixels or 39 points, and another one without more space has 45 pixels. All fonts are the same.
+    let top = 100.0 + 3.6 + 9.0 + 28.0 * 0.96;
+    let wanted = [top, top + 39.0, top + 2.0 * 39.0 + 9.75];
+    assert_eq!(google.len(), 3);
+    for ((y, text), wanted) in google.iter().zip(wanted) {
+        assert!((y - wanted).abs() < 0.02, "{text} is at {y} and not at {wanted}");
+    }
+    // The link looks like other text, as the file says nothing else about it.
+    let scene = deck.scene(0);
+    let paragraphs = &scene.shape(id).unwrap().words.as_ref().unwrap().paragraphs;
+    let (plain, link) = (&paragraphs[0].pieces[0].style, &paragraphs[1].pieces[0].style);
+    assert_eq!((link.color, link.underline), (plain.color, false));
+    // It can get a line below it, and new links have the color for links.
+    deck.change_text(0, shape(id), |body| {
+        typing::change_letters(body, None, &LetterChange::Underline(true));
+        let first = Some((Spot::new(0, 0), Spot::new(0, 3)));
+        typing::change_letters(body, first, &LetterChange::Link(Some(rel.clone())));
+    });
+    let scene = deck.scene(0);
+    let paragraphs = &scene.shape(id).unwrap().words.as_ref().unwrap().paragraphs;
+    assert!(paragraphs[1].pieces[0].style.underline);
+    let (new, old) = (&paragraphs[0].pieces[0].style, &paragraphs[0].pieces[1].style);
+    assert!(new.link.is_some() && new.underline && new.color != old.color);
+    keep(&deck, "google");
+}
+
 #[test]
 fn letters_become_links() {
     let mut deck = new_deck();

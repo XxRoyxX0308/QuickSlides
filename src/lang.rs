@@ -124,6 +124,7 @@ pub struct Text {
     pub address_hint: &'static str,
     pub apply: &'static str,
     pub remove_link: &'static str,
+    pub open_link_hint: &'static str,
 
     // Panel: colors
     pub no_color: &'static str,
@@ -329,6 +330,7 @@ static ENGLISH: Text = Text {
     address_hint: "Web or mail address",
     apply: "Apply",
     remove_link: "Remove link",
+    open_link_hint: "Ctrl+click opens it",
 
     no_color: "None",
     design_colors: "Colors of this design",
@@ -507,6 +509,7 @@ static TRADITIONAL_CHINESE: Text = Text {
     address_hint: "網址或電子郵件",
     apply: "套用",
     remove_link: "移除連結",
+    open_link_hint: "按住 Ctrl 點一下即可開啟",
 
     no_color: "無",
     design_colors: "這個設計的顏色",

@@ -22,12 +22,18 @@ A PowerPoint file only changes where you change it. Whatever QuickSlides does no
 know, such as animations and macros, stays in the file as it was. Files of the
 other kinds are never touched: their slides go into a new file.
 
+Files from Google Slides (File, Download, `.pptx`) look like they do there: lines
+have the same height and break in the same places, and fonts that come inside the
+file are used without installing them. They keep everything that Google Slides needs
+when you upload them again.
+
 ## What it can do
 
 - Write text right on the slide, in tables too, with any input method
 - Font, size, color, highlight, bullets, numbers, line spacing and more
 - Copy the look of text to other text
-- Links in text, which open while you present
+- Links in text, which open while you present. While you edit, the mouse shows where
+  a link leads.
 - Add text, shapes, lines, arrows, pictures and tables
 - Move, resize and turn things with the mouse, with snapping, or type the numbers
 - Change the form of shapes with their yellow handles, and crop pictures
@@ -56,6 +62,7 @@ other kinds are never touched: their slides go into a new file.
 | Give other text the same look | Click the brush, then drag across the other text, or click it once for all of it |
 | The same with keys | `Ctrl+Shift+C`, then `Ctrl+Shift+V` |
 | Turn text into a link | Select it, and press `Ctrl+K` |
+| Open a link | `Ctrl` + click |
 | Paste text, pictures and picture files | `Ctrl+V` |
 | Copy what is selected, or the slide | `Ctrl+D` |
 | Group, ungroup | `Ctrl+G`, `Ctrl+Shift+G` |
@@ -88,8 +95,8 @@ Good to know about files that become a new one:
 - Charts and formulas in `.odp` files become pictures.
 - Animations and transitions are lost.
 
-If a font is not on the computer, QuickSlides says so and shows a similar one.
-Lines may then break in other places.
+If a font is neither on the computer nor in the file, QuickSlides says so and shows a
+similar one. Lines may then break in other places.
 
 ## Building
 
@@ -127,6 +134,7 @@ the slides are drawn from there. This is why nothing gets lost.
 | `shapes.rs`, `colors.rs`, `style.rs`, `words.rs`, `table.rs`, `chart.rs`, `numbers.rs` | What a scene is made of |
 | `images.rs`, `metafile.rs` | Pictures, and old Windows drawings |
 | `render.rs`, `text.rs` | Drawing a scene and its text |
+| `embedded.rs` | Fonts that come inside a presentation |
 | `canvas.rs`, `raster.rs`, `pdf.rs` | What to draw on: a picture or a PDF |
 | `blank.rs` | New presentations |
 | `open.rs` | Opening files of all kinds |

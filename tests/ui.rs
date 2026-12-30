@@ -561,10 +561,9 @@ fn handles_show_that_they_can_be_pulled() {
     assert_eq!(w.color(away, corner), [255, 255, 255]);
     assert_eq!(w.color(corner, corner), pencil);
     assert_eq!(w.color(away, top), [255, 255, 255]);
-    let color = w.color(top, top);
-    w.shot("turn");
-    // The sign for turning has its middle open.
-    assert_eq!(color, pencil);
+    // The arrow for turning is bent around the dot.
+    assert_eq!(w.color(top, top), pencil);
+    assert_eq!(w.color(top, top - vec2(0.0, 13.5)), [0x1E, 0x23, 0x28]);
     assert_eq!(w.harness.output().platform_output.cursor_icon, CursorIcon::None);
     w.shot("turn");
     w.harness.hover_at(corner);
@@ -651,16 +650,33 @@ fn links_open_while_presenting() {
     let place = w.place();
     let end = (place.x + 7.2 + laid.unwrap().layout.width - 8.0, place.center().1);
     let slide = w.document().slide();
+    let opened = |w: &mut Window| {
+        let commands = &w.harness.output().platform_output.commands;
+        commands.iter().any(|c| matches!(c, OutputCommand::OpenUrl(url) if url.url == "https://example.com"))
+    };
+
+    // While editing, the address appears next to the mouse. The other letters have none.
+    let shown = |w: &mut Window, at: Pos2| {
+        w.harness.hover_at(at);
+        w.harness.run_steps(3);
+        w.harness.query_by_label_contains("https://example.com").is_some()
+    };
+    let (letters, link) = (w.at((place.x + 12.0, end.1)), w.at(end));
+    assert!(!shown(&mut w, letters));
+    assert!(shown(&mut w, link));
+    w.shot("hover_link");
+    w.harness.event(Event::ModifiersChanged(Modifiers::COMMAND));
+    w.button(link, true, Modifiers::COMMAND);
+    w.button(link, false, Modifiers::COMMAND);
+    assert!(opened(&mut w));
+    w.harness.event(Event::ModifiersChanged(Modifiers::NONE));
+
     w.key(Modifiers::SHIFT, Key::F5);
     w.settle();
     // The slide fills the window from side to side.
     let scale = SIZE.x / 960.0;
     let top = (SIZE.y - 540.0 * scale) / 2.0;
     let at = pos2(end.0 as f32 * scale, top + end.1 as f32 * scale);
-    let opened = |w: &mut Window| {
-        let commands = &w.harness.output().platform_output.commands;
-        commands.iter().any(|c| matches!(c, OutputCommand::OpenUrl(url) if url.url == "https://example.com"))
-    };
     w.harness.hover_at(at);
     w.harness.run_steps(2);
     w.shot("show_link");

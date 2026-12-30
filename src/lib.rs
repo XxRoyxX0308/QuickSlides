@@ -9,6 +9,7 @@
 //! - `scene`: a slide with everything looked up, made of `shapes`, `colors`, `style`, `words`,
 //!   `table`, `chart` (with `numbers`) and `images` (with `metafile`)
 //! - `render`, `text`: drawing a scene on a `canvas`, which is a picture (`raster`) or a `pdf`
+//! - `embedded`: fonts that come inside a presentation
 //! - `blank`: new presentations
 //! - `open`: files of all kinds. `ppt` (with `ppt_shapes`) and `odp` (with `odp_shapes`,
 //!   `odp_paths` and `svm`) read those of other programs, and `convert` makes new ones of them
@@ -30,6 +31,7 @@ pub mod convert;
 pub mod deck;
 pub mod document;
 pub mod edit;
+pub mod embedded;
 pub mod export;
 pub mod handles;
 pub mod icon;

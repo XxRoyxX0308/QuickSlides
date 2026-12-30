@@ -1,12 +1,13 @@
 //! The slide in the middle of the window: choosing, moving, resizing and turning what is on it,
 //! and typing right where the text is.
 
+use crate::canvas::{LinkPlace, Links};
 use crate::document::Document;
 use crate::edit::{Order, Target};
 use crate::handles::{self, Guide, HANDLES, Marks, Point};
 use crate::lang::Text;
 use crate::pictures::{Pictures, Place};
-use crate::render::TableGrid;
+use crate::render::{self, TableGrid};
 use crate::scene::{Body, Frame, Scene, Shape};
 use crate::shapes;
 use crate::style::Fill;
@@ -15,10 +16,11 @@ use crate::theme;
 use crate::typing::{LetterChange, ParagraphChange};
 use crate::words::Style;
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, Event, ImeEvent, Key, Modifiers, PointerButton, Pos2, Rect,
-    Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
+    self, Align2, Color32, CursorIcon, Event, ImeEvent, Key, Modifiers, OpenUrl, PointerButton, Pos2,
+    Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
 use egui_phosphor::regular as icon;
+use std::sync::Arc;
 use tiny_skia::Transform;
 
 /// The shapes to choose from, by the names that files have for them.
@@ -115,6 +117,9 @@ pub struct Stage {
     hot: Hit,
     /// The look for the next text that is clicked or dragged across.
     pub brush: Option<Box<Style>>,
+    /// The links on the slide, and the one under the mouse.
+    links: Option<(Arc<Scene>, Links)>,
+    link: Option<LinkPlace>,
     guides: Vec<Guide>,
     wheel: f32,
     last_key: f64,
@@ -131,6 +136,8 @@ impl Default for Stage {
             drag: None,
             hot: Hit::Nothing,
             brush: None,
+            links: None,
+            link: None,
             guides: Vec::new(),
             wheel: 0.0,
             last_key: f64::MIN,
@@ -229,10 +236,14 @@ impl Stage {
         } else {
             self.hot = Hit::Nothing;
         }
+        if !is_active || is_popup {
+            self.link = None;
+        }
 
         self.paint(ui, document, pictures, t, view);
+        self.paint_link(ui, t, view);
         if is_active && (response.contains_pointer() || self.drag.is_some()) {
-            self.paint_pointer(ui);
+            self.paint_pointer(ui, document);
         }
         if is_active && ui.memory(|m| m.has_focus(id)) {
             self.tell_input_method(ui, document, view);
@@ -320,6 +331,7 @@ impl Stage {
                 document.finish_change();
             }
         }
+        self.find_link(ui, response, document, view);
         if response.clicked()
             && let Some(at) = response.interact_pointer_pos()
             && let Some(look) = self.brush.take()
@@ -327,6 +339,11 @@ impl Stage {
             if let Some(target) = text_at(document, view.to_slide(at), view.reach()) {
                 document.set_look(target, look);
             }
+        } else if response.clicked()
+            && modifiers.command
+            && let Some(link) = self.link.as_ref().filter(|link| link.is_safe())
+        {
+            ui.ctx().open_url(OpenUrl::new_tab(&link.address));
         } else if response.clicked()
             && let Some(at) = response.interact_pointer_pos()
         {
@@ -369,28 +386,73 @@ impl Stage {
                 ui.ctx().set_cursor_icon(CursorIcon::Text);
             }
         } else if response.hovered() || self.drag.is_some() {
-            ui.ctx().set_cursor_icon(cursor(document, self.hot));
+            let opens = modifiers.command && self.link.as_ref().is_some_and(LinkPlace::is_safe);
+            let icon = if opens { CursorIcon::PointingHand } else { cursor(document, self.hot) };
+            ui.ctx().set_cursor_icon(icon);
         }
     }
 
-    /// Signs that go with the mouse pointer, or take its place, as systems have none for this.
-    fn paint_pointer(&self, ui: &egui::Ui) {
-        let (symbol, moved) = match self.hot {
-            _ if self.brush.is_some() => (icon::PAINT_BRUSH, vec2(15.0, 13.0)),
-            Hit::Turn => (icon::ARROW_CLOCKWISE, Vec2::ZERO),
-            _ => return,
+    /// Looks for a link under the mouse.
+    fn find_link(&mut self, ui: &egui::Ui, response: &egui::Response, document: &Document, view: View) {
+        // Typing hides it until the mouse moves again, as it could cover what is typed.
+        let moved = ui.input(|i| i.time - f64::from(i.pointer.time_since_last_movement()));
+        let is_free = self.drag.is_none() && moved > self.last_key;
+        self.link = response.hover_pos().filter(|_| is_free).and_then(|at| {
+            if !matches!(hit(document, view, at), Hit::Text | Hit::Shape(_) | Hit::Nothing) {
+                return None;
+            }
+            let scene = document.scene();
+            if self.links.as_ref().is_none_or(|(known, _)| !Arc::ptr_eq(known, scene)) {
+                self.links = Some((scene.clone(), render::links(scene)));
+            }
+            let (x, y) = view.to_slide(at);
+            self.links.as_ref()?.1.at(x as f32, y as f32).cloned()
+        });
+    }
+
+    /// Links can look like any other text, so show where one is and where it leads.
+    fn paint_link(&self, ui: &egui::Ui, t: &'static Text, view: View) {
+        let (Some(link), Some((_, links))) = (&self.link, &self.links) else { return };
+        let corners = |place: &LinkPlace| {
+            place.corners().map(|(x, y)| view.to_screen((x.into(), y.into()))).to_vec()
         };
+        // One link can go over several lines.
+        for place in links.places.iter().filter(|place| place.address == link.address) {
+            let color = theme::PENCIL.gamma_multiply(0.18);
+            ui.painter().add(egui::Shape::convex_polygon(corners(place), color, Stroke::NONE));
+        }
+        let area = Rect::from_points(&corners(link));
+        let id = egui::Id::unique("link");
+        let bubble = egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), id, area);
+        bubble.show(|ui| {
+            ui.label(format!("{}  {}", icon::LINK, link.readable()));
+            if link.is_safe() {
+                ui.label(egui::RichText::new(t.open_link_hint).color(theme::INK_SOFT).size(12.0));
+            }
+        });
+    }
+
+    /// Signs that go with the mouse pointer, or take its place, as systems have none for this.
+    fn paint_pointer(&self, ui: &egui::Ui, document: &Document) {
+        if self.brush.is_none() && self.hot != Hit::Turn {
+            return;
+        }
         let Some(at) = ui.input(|i| i.pointer.latest_pos()) else { return };
         let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("pointer"));
         let painter = ui.ctx().layer_painter(layer);
+        if self.brush.is_none() {
+            let turn = single_place(document).map_or(0.0, |(_, frame)| frame.turn);
+            return paint_turn_pointer(&painter, at, turn.to_radians() as f32);
+        }
         let write = |moved: Vec2, color| {
-            painter.text(at + moved, Align2::CENTER_CENTER, symbol, theme::regular(23.0), color);
+            let at = at + vec2(15.0, 13.0) + moved;
+            painter.text(at, Align2::CENTER_CENTER, icon::PAINT_BRUSH, theme::regular(23.0), color);
         };
         // White around it keeps it visible on every color.
         for step in 0..8 {
-            write(moved + Vec2::angled(step as f32 * std::f32::consts::FRAC_PI_4) * 1.5, Color32::WHITE);
+            write(Vec2::angled(step as f32 * std::f32::consts::FRAC_PI_4) * 1.5, Color32::WHITE);
         }
-        write(moved, theme::INK);
+        write(Vec2::ZERO, theme::INK);
     }
 
     fn start_drag(&mut self, document: &mut Document, hit: Hit, from: Point, modifiers: Modifiers) {
@@ -875,6 +937,26 @@ fn cell_at(shape: &Shape, frame: &Frame, point: Point) -> Option<(usize, usize)>
         }
     }
     None
+}
+
+/// A bent arrow with two tips around the dot for turning.
+fn paint_turn_pointer(painter: &egui::Painter, at: Pos2, turn: f32) {
+    const RADIUS: f32 = 13.5;
+    const BEND: f32 = 0.8;
+    let place = |angle: f32| at + Vec2::angled(turn + angle - std::f32::consts::FRAC_PI_2) * RADIUS;
+    let shaft: Vec<Pos2> = (-10..=10).map(|step| place(step as f32 / 10.0 * BEND)).collect();
+    let tips = [-1.0, 1.0].map(|side| {
+        let (from, to) = (place(side * BEND), place(side * (BEND + 0.42)));
+        let across = (to - from).normalized().rot90() * 3.6;
+        vec![to, from + across, from - across]
+    });
+    // White around it keeps it visible on every color.
+    for (color, edge) in [(Color32::WHITE, 1.2), (theme::INK, 0.0)] {
+        painter.add(egui::Shape::line(shaft.clone(), Stroke::new(2.0 + 2.0 * edge, color)));
+        for tip in &tips {
+            painter.add(egui::Shape::convex_polygon(tip.clone(), color, Stroke::new(2.0 * edge, color)));
+        }
+    }
 }
 
 fn cursor(document: &Document, hit: Hit) -> CursorIcon {

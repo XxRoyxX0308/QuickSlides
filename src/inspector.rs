@@ -287,15 +287,15 @@ impl Inspector {
                 filter.request_focus();
             }
             let wanted = self.font_filter.to_lowercase();
-            let names: Vec<&String> =
-                text::font_names().iter().filter(|n| n.to_lowercase().contains(&wanted)).collect();
+            let mut names = text::font_names();
+            names.retain(|name| name.to_lowercase().contains(&wanted));
             let height = ui.spacing().interact_size.y;
             let rows = ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]);
             rows.show_rows(ui, height, names.len(), |ui, range| {
                 for name in &names[range] {
-                    let label = Button::selectable(*name == current, name.as_str());
+                    let label = Button::selectable(name == current, name.as_str());
                     if ui.add(label.min_size(vec2(ui.available_width(), height))).clicked() {
-                        document.change_letters(LetterChange::Font((*name).clone()));
+                        document.change_letters(LetterChange::Font(name.clone()));
                         ui.close();
                     }
                 }

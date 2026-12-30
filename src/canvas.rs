@@ -47,8 +47,10 @@ pub struct Glyph {
 /// Letters that share a font, a size and a color.
 pub struct Letters<'a> {
     pub font: &'a FontData,
-    /// For fonts with adjustable weight.
+    /// For fonts with adjustable weight: the place on each of their axes, and the same as names
+    /// of axes and values.
     pub coords: &'a [i16],
+    pub axes: &'a [([u8; 4], f32)],
     pub size: f32,
     pub color: Color,
     /// The font has no bold or slanted version, so it is made up.
@@ -73,19 +75,66 @@ pub trait Canvas {
 /// Takes note of where links are, and draws nothing.
 #[derive(Clone, Debug, Default)]
 pub struct Links {
-    /// From the back to the front, each with the transform from the slide back to its area.
-    places: Vec<(Area, Transform, String)>,
+    /// From the back to the front.
+    pub places: Vec<LinkPlace>,
+}
+
+/// Linked letters that stand next to each other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkPlace {
+    area: Area,
+    at: Transform,
+    pub address: String,
 }
 
 impl Links {
-    /// The address at a point of the slide.
-    pub fn at(&self, x: f32, y: f32) -> Option<&str> {
-        let is_there = |(area, back, _): &&(Area, Transform, String)| {
+    /// The link at a point of the slide.
+    pub fn at(&self, x: f32, y: f32) -> Option<&LinkPlace> {
+        self.places.iter().rev().find(|place| place.contains(x, y))
+    }
+}
+
+impl LinkPlace {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        let Some(back) = self.at.invert() else { return false };
+        let mut point = tiny_skia::Point::from_xy(x, y);
+        back.map_point(&mut point);
+        let Area { x, y, w, h } = self.area;
+        (x..=x + w).contains(&point.x) && (y..=y + h).contains(&point.y)
+    }
+
+    /// Its corners on the slide.
+    pub fn corners(&self) -> [(f32, f32); 4] {
+        let Area { x, y, w, h } = self.area;
+        [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(x, y)| {
             let mut point = tiny_skia::Point::from_xy(x, y);
-            back.map_point(&mut point);
-            (area.x..=area.x + area.w).contains(&point.x) && (area.y..=area.y + area.h).contains(&point.y)
-        };
-        self.places.iter().rev().find(is_there).map(|place| place.2.as_str())
+            self.at.map_point(&mut point);
+            (point.x, point.y)
+        })
+    }
+
+    /// Whether a browser or mail program can open it. Anything else could be a program in a file
+    /// from somebody else.
+    pub fn is_safe(&self) -> bool {
+        let start = self.address.to_ascii_lowercase();
+        ["https://", "http://", "mailto:"].iter().any(|kind| start.starts_with(kind))
+    }
+
+    /// The address with its letters instead of the codes for them, as browsers show it.
+    pub fn readable(&self) -> String {
+        let mut bytes = Vec::new();
+        let mut rest = self.address.as_bytes();
+        while let [first, more @ ..] = rest {
+            let code = more.get(..2).filter(|_| *first == b'%');
+            let code = code.and_then(|code| u8::from_str_radix(std::str::from_utf8(code).ok()?, 16).ok());
+            // Signs such as spaces and slashes keep their codes, as they would say something else.
+            let letter = code.filter(|code| !code.is_ascii());
+            bytes.push(letter.unwrap_or(*first));
+            rest = if letter.is_some() { &more[2..] } else { more };
+        }
+        let text = String::from_utf8(bytes).ok();
+        let is_text = |text: &String| text.chars().all(|c| c.is_ascii() || c.is_alphanumeric());
+        text.filter(is_text).unwrap_or_else(|| self.address.clone())
     }
 }
 
@@ -98,6 +147,27 @@ impl Canvas for Links {
     fn unclip(&mut self) {}
 
     fn link(&mut self, area: Area, address: &str, at: Transform) {
-        self.places.extend(at.invert().map(|back| (area, back, address.to_owned())));
+        self.places.push(LinkPlace { area, at, address: address.to_owned() });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_can_be_read() {
+        let link = |address: &str| {
+            let area = Area { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+            LinkPlace { area, at: Transform::identity(), address: address.to_owned() }
+        };
+        let wiki = link("https://zh.wikipedia.org/wiki/%E9%87%91%E9%96%80?a=%20%2F");
+        assert_eq!(wiki.readable(), "https://zh.wikipedia.org/wiki/\u{91D1}\u{9580}?a=%20%2F");
+        // Broken codes and signs that turn text around stay as they are.
+        for address in ["https://a.b/%E9%87", "https://a.b/%E2%80%AEx", "https://a.b/100%", "x%+1%zz"] {
+            assert_eq!(link(address).readable(), address);
+        }
+        assert!(wiki.is_safe() && link("MAILTO:a@b.c").is_safe());
+        assert!(!link("file:///c:/program.exe").is_safe() && !link("program.exe").is_safe());
     }
 }

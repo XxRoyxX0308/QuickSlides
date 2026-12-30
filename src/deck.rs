@@ -48,6 +48,7 @@ impl Deck {
         let side = |name| root.child("p:sldSz").and_then(|s| s.number(name)).filter(|s| *s > 0.0);
         let (width, height) = (side("cx").unwrap_or(9_144_000.0), side("cy").unwrap_or(6_858_000.0));
         let size = ((width / EMU).clamp(SIDE.0, SIDE.1), (height / EMU).clamp(SIDE.0, SIDE.1));
+        crate::embedded::load(&package, &main);
         let mut deck = Deck { package, main, size, slides: Vec::new() };
         deck.find_slides();
         deck.make_ids_unique();

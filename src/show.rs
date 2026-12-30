@@ -118,11 +118,8 @@ impl Show {
         if self.links.as_ref().is_none_or(|known| known.0 != slide) {
             self.links = Some((slide, render::links(&deck.scene(slide))));
         }
-        let address = self.links.as_ref()?.1.at(at.x, at.y)?;
-        // Anything else could be a program in a file from somebody else.
-        let start = address.to_ascii_lowercase();
-        let is_safe = ["https://", "http://", "mailto:"].iter().any(|kind| start.starts_with(kind));
-        is_safe.then(|| address.to_owned())
+        let link = self.links.as_ref()?.1.at(at.x, at.y)?;
+        link.is_safe().then(|| link.address.clone())
     }
 
     fn end(&self, ui: &egui::Ui) -> bool {

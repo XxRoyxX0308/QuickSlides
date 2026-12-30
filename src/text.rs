@@ -3,15 +3,15 @@
 use crate::canvas::{Area, Canvas, Glyph, Letters, Paint};
 use crate::colors::Color;
 use crate::words::{Align, Bullet, Caps, Direction, Fit, Gap, Paragraph, Style, Words};
-use parley::fontique::{Collection, FontWeight, FontWidth};
+use parley::fontique::{Blob, Collection, FontInfoOverride, FontWeight, FontWidth};
 use parley::layout::{Alignment, AlignmentOptions, IndentOptions, PositionedLayoutItem};
 use parley::style::{FontFamily, FontFamilyName, FontStyle, LineHeight, OverflowWrap, StyleProperty};
 use parley::style::{BaselineShift, VerticalAlign};
 use parley::editing::{Cursor, Selection};
-use parley::{Affinity, BaseDirection, FontContext, InlineBox, Language, Layout, LayoutContext};
+use parley::{Affinity, BaseDirection, FontContext, InlineBox, Language, Layout, LayoutContext, LineBreakContext};
 use std::cell::RefCell;
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tiny_skia::{FillRule, Transform};
 
 /// Stands for a tab, whose width depends on what comes before it.
@@ -74,6 +74,7 @@ struct Block {
     moved: Vec<(f32, f32)>,
     bullet: Option<(Layout<Ink>, String, f32)>,
     line: Gap,
+    is_google: bool,
 }
 
 /// The text as it is drawn. It can differ from what was typed, such as in capitals.
@@ -126,19 +127,24 @@ fn with_tools<T>(work: impl FnOnce(&mut Tools) -> T) -> T {
     })
 }
 
-/// The names of all fonts on this computer.
-pub fn font_names() -> &'static [String] {
-    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        with_tools(|tools| {
-            let names = tools.fonts.collection.family_names();
-            let mut names: Vec<String> =
-                names.filter(|n| !n.starts_with(['@', '.'])).map(str::to_owned).collect();
-            names.sort_by_key(|name| name.to_lowercase());
-            names.dedup();
-            names
-        })
+/// The names of all fonts that text can have, from this computer and from presentations.
+pub fn font_names() -> Vec<String> {
+    with_tools(|tools| {
+        let names = tools.fonts.collection.family_names();
+        let mut names: Vec<String> =
+            names.filter(|n| !n.starts_with(['@', '.'])).map(str::to_owned).collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup();
+        names
     })
+}
+
+/// Takes in a font from a file, for all texts from now on.
+pub fn add_font(name: &str, file: Vec<u8>) {
+    let info = FontInfoOverride { family_name: Some(name), ..FontInfoOverride::default() };
+    with_tools(|tools| {
+        tools.fonts.collection.register_fonts(Blob::new(Arc::new(file)), Some(info));
+    });
 }
 
 pub fn has_font(name: &str) -> bool {
@@ -204,7 +210,14 @@ struct Setting {
     shift: f32,
 }
 
-fn setting(fonts: &mut Collection, style: &Style, scale: f64) -> Setting {
+/// Fonts that browsers use for Chinese, Japanese and Korean before others. Windows brings them along
+/// since 2025.
+const NOTO: [(&str, &str); 4] = [
+    ("ja", "Noto Sans JP"), ("ko", "Noto Sans KR"), ("zh-CN", "Noto Sans SC"),
+    ("", "Noto Sans TC"),
+];
+
+fn setting(fonts: &mut Collection, style: &Style, scale: f64, is_google: bool) -> Setting {
     let mut families = Vec::new();
     let (mut weight, mut width) = (None, None);
     let named = |name: String| FontFamilyName::Named(name.into());
@@ -230,7 +243,10 @@ fn setting(fonts: &mut Collection, style: &Style, scale: f64) -> Setting {
         Some(l) if l.starts_with("zh-CN") || l.starts_with("zh-SG") => Some("Microsoft YaHei"),
         _ => None,
     };
-    families.extend(spare.into_iter().chain(SPARE).map(FontFamilyName::named));
+    let language = style.language.as_deref().unwrap_or_default();
+    let noto = NOTO.iter().find(|(start, _)| is_google && language.starts_with(start));
+    let spare = noto.map(|(_, name)| *name).into_iter().chain(spare).chain(SPARE);
+    families.extend(spare.map(FontFamilyName::named));
     let raised = style.shift != 0.0;
     let size = style.size * scale * if raised { 0.66 } else { 1.0 };
     Setting {
@@ -275,6 +291,12 @@ fn properties(setting: &Setting, style: &Style, line: LineHeight, scale: f64) ->
 fn line_height(size: f64) -> f64 {
     size * 1.2
 }
+
+/// Google Slides gives lines the same height in all fonts, and puts all letters this far below the
+/// top of their line, as a share of their size. Lines and gaps have whole pixels, which are 3/4 of
+/// a point.
+const GOOGLE_BASELINE: f32 = 0.96;
+const PIXEL: f64 = 0.75;
 
 fn points(gap: Gap, size: f64) -> f64 {
     match gap {
@@ -382,18 +404,19 @@ impl TextLayout {
         let is_upright = self.direction == Direction::DownUpright;
         // All highlights come first, so that none of them covers letters of the line before.
         for (block, _, line, place) in self.lines(at) {
-            draw_highlights(canvas, &line, place, baseline_shift(&line, block.line));
+            draw_highlights(canvas, &line, place, block.baseline_shift(&line));
         }
         for (block, index, line, place) in self.lines(at) {
-            let down = baseline_shift(&line, block.line);
+            let down = block.baseline_shift(&line);
+            let underline = if block.is_google { GOOGLE_UNDERLINE } else { UNDERLINE };
             if index == 0
                 && let Some((bullet, sign, bullet_x)) = &block.bullet
                 && let Some(own) = bullet.lines().next()
             {
                 let level = line.metrics().baseline + down - own.metrics().baseline;
-                draw_line(canvas, &own, sign, place.pre_translate(*bullet_x, level), 0.0, false);
+                draw_line(canvas, &own, sign, place.pre_translate(*bullet_x, level), Manner::default());
             }
-            draw_line(canvas, &line, &block.text.text, place, down, is_upright);
+            draw_line(canvas, &line, &block.text.text, place, Manner { down, is_upright, underline });
         }
     }
 
@@ -564,32 +587,39 @@ fn line_at(layout: &Layout<Ink>, y: f32) -> usize {
     layout.lines().take_while(is_above).count().min(layout.len().max(1) - 1)
 }
 
-/// PowerPoint puts all space between lines above the letters, not half above and half below.
-fn baseline_shift(line: &parley::Line<Ink>, gap: Gap) -> f32 {
-    let metrics = line.metrics();
-    let (mut ascent, mut descent) = (0.0_f32, 0.0_f32);
-    for run in line.runs() {
-        let m = run.font_metrics();
-        ascent = ascent.max(m.ascent);
-        descent = descent.max(m.descent);
+impl Block {
+    /// PowerPoint puts all space between lines above the letters, not half above and half below.
+    /// Google Slides puts it below.
+    fn baseline_shift(&self, line: &parley::Line<Ink>) -> f32 {
+        let metrics = line.metrics();
+        let (mut ascent, mut descent, mut size) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for run in line.runs() {
+            let m = run.font_metrics();
+            ascent = ascent.max(m.ascent);
+            descent = descent.max(m.descent);
+            size = size.max(run.font_size());
+        }
+        if ascent + descent == 0.0 {
+            return 0.0;
+        }
+        if self.is_google {
+            return metrics.block_min_coord + size * GOOGLE_BASELINE - metrics.baseline;
+        }
+        let height = metrics.block_max_coord - metrics.block_min_coord;
+        let below = match self.line {
+            Gap::Share(_) => descent,
+            Gap::Points(_) => height * descent / (ascent + descent),
+        };
+        metrics.block_min_coord + height - below - metrics.baseline
     }
-    if ascent + descent == 0.0 {
-        return 0.0;
-    }
-    let height = metrics.block_max_coord - metrics.block_min_coord;
-    let below = match gap {
-        Gap::Share(_) => descent,
-        Gap::Points(_) => height * descent / (ascent + descent),
-    };
-    metrics.block_min_coord + height - below - metrics.baseline
 }
 
 /// Where the lines below and across letters and their highlight begin, seen from the baseline, and
 /// how high they are, as shares of the size of the letters. Every font has its own idea of this, but
 /// what goes across Latin and Chinese letters should be one straight bar.
-const UNDERLINE: f32 = 0.12;
-const STRIKE: f32 = -0.32;
-const BAR: f32 = 0.06;
+const UNDERLINE: (f32, f32) = (0.12, 0.06);
+const GOOGLE_UNDERLINE: (f32, f32) = (0.065, 0.09);
+const STRIKE: (f32, f32) = (-0.32, 0.06);
 const HIGHLIGHT: (f32, f32) = (-0.95, 1.2);
 
 /// A bar along letters.
@@ -658,12 +688,29 @@ fn draw_highlights(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, at: Transf
     }
 }
 
-fn draw_line(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, text: &str, at: Transform, down: f32, is_upright: bool) {
+/// How to draw a line.
+#[derive(Clone, Copy)]
+struct Manner {
+    /// How far down the letters are moved.
+    down: f32,
+    /// Chinese letters stay upright in text that runs down.
+    is_upright: bool,
+    underline: (f32, f32),
+}
+
+impl Default for Manner {
+    fn default() -> Manner {
+        Manner { down: 0.0, is_upright: false, underline: UNDERLINE }
+    }
+}
+
+fn draw_line(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, text: &str, at: Transform, manner: Manner) {
+    let Manner { down, is_upright, underline } = manner;
     let metrics = line.metrics();
     let below = bars(line, |run| run.style().brush.color.filter(|_| run.style().underline.is_some()));
-    draw_bars(canvas, below, (UNDERLINE, BAR), at, down);
+    draw_bars(canvas, below, underline, at, down);
     let across = bars(line, |run| run.style().brush.color.filter(|_| run.style().strikethrough.is_some()));
-    draw_bars(canvas, across, (STRIKE, BAR), at, down);
+    draw_bars(canvas, across, STRIKE, at, down);
     for item in line.items() {
         let PositionedLayoutItem::GlyphRun(run) = item else { continue };
         let style = run.style();
@@ -694,10 +741,13 @@ fn draw_line(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, text: &str, at: 
         }
         let synthesis = run.run().synthesis();
         let coords: Vec<i16> = run.run().normalized_coords().iter().map(|c| c.to_bits()).collect();
+        let axes = synthesis.variation_settings().map(|(tag, value)| (tag.to_bytes(), value));
+        let axes: Vec<_> = axes.collect();
         canvas.letters(
             &Letters {
                 font: run.run().font(),
                 coords: &coords,
+                axes: &axes,
                 size: run.run().font_size(),
                 color,
                 fake_bold: synthesis.embolden(),
@@ -755,13 +805,17 @@ fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>) -> TextLayou
     for (index, paragraph) in words.paragraphs.iter().enumerate() {
         let first = paragraph.pieces.iter().find(|p| !p.text.is_empty()).map(|p| &p.style);
         let first = first.unwrap_or(&paragraph.end);
-        let space = |gap| points(gap, first.size) * scale;
-        if index > 0 {
+        let space = |gap| {
+            let space = points(gap, first.size) * scale;
+            if words.is_google { (space / PIXEL).floor() * PIXEL } else { space }
+        };
+        // PowerPoint leaves out the space above the first paragraph.
+        if index > 0 || words.is_google {
             y += space_after + space(paragraph.before);
         }
         space_after = space(paragraph.after);
         let number = numbers.next(paragraph);
-        let mut block = set_block(tools, paragraph, first, number, width, scale, less);
+        let mut block = set_block(tools, paragraph, first, number, width, (scale, less), words.is_google);
         block.y = y as f32;
         y += block.layout.height() as f64;
         let indent = block.layout.lines().next().map_or(0.0, |l| l.metrics().indent);
@@ -771,6 +825,9 @@ fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>) -> TextLayou
         });
         widest = widest.max(own.fold(0.0, f32::max) as f64 + paragraph.left);
         blocks.push(block);
+    }
+    if words.is_google {
+        y += space_after;
     }
     TextLayout {
         blocks,
@@ -788,10 +845,14 @@ fn set_block(
     first: &Style,
     number: usize,
     width: Option<f64>,
-    scale: f64,
-    less: f64,
+    (scale, less): (f64, f64),
+    is_google: bool,
 ) -> Block {
-    let line = match paragraph.line {
+    let line = |style: &Style| match paragraph.line {
+        Gap::Share(share) if is_google => {
+            let height = line_height(style.size * scale) * (share - less).max(0.1);
+            LineHeight::Absolute(((height / PIXEL).round() * PIXEL) as f32)
+        }
         Gap::Share(share) => LineHeight::MetricsRelative((share - less).max(0.1) as f32),
         Gap::Points(points) => LineHeight::Absolute((points * scale) as f32),
     };
@@ -816,7 +877,7 @@ fn set_block(
             spacing: 0.0,
             ..first.clone()
         };
-        let layout = set_line(tools, &sign, &style, scale);
+        let layout = set_line(tools, &sign, &style, scale, is_google);
         let needed = layout.width() as f64 + size * scale * 0.2;
         let x = paragraph.left + paragraph.indent;
         indent = (paragraph.indent + needed).max(0.0);
@@ -829,22 +890,25 @@ fn set_block(
         .iter()
         .map(|(range, style)| {
             let size = scale * if style.1 { 0.8 } else { 1.0 };
-            let setting = setting(&mut tools.fonts.collection, style.0, size);
-            (range.clone(), properties(&setting, style.0, line, scale))
+            let setting = setting(&mut tools.fonts.collection, style.0, size, is_google);
+            (range.clone(), properties(&setting, style.0, line(style.0), scale))
         })
         .collect();
     // Every line is at least as high as the general style, so that is the smallest one.
     let least = runs.iter().filter(|(range, _)| !range.is_empty()).map(|(_, style)| style.0);
     let least = least.min_by(|a, b| a.size.total_cmp(&b.size)).unwrap_or(first);
-    let base = setting(&mut tools.fonts.collection, least, scale);
+    let base = setting(&mut tools.fonts.collection, least, scale, is_google);
     let mut builder = tools.layouts.ranged_builder(&mut tools.fonts, &text.text, 1.0, false);
-    for property in properties(&base, least, line, scale) {
+    for property in properties(&base, least, line(least), scale) {
         // Only letters are raised or lowered, not the line itself.
         if !matches!(property, StyleProperty::VerticalAlign(_)) {
             builder.push_default(property);
         }
     }
     builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+    if is_google {
+        builder.set_line_break_override(Some(&stays_together));
+    }
     for (range, properties) in settings {
         for property in properties {
             builder.push(property, range.clone());
@@ -890,12 +954,18 @@ fn set_block(
         };
         (bullet, sign, x)
     });
-    Block { layout, text, x, y: 0.0, moved: Vec::new(), bullet, line: paragraph.line }
+    Block { layout, text, x, y: 0.0, moved: Vec::new(), bullet, line: paragraph.line, is_google }
+}
+
+/// Google Slides breaks long addresses only where the line is full, not at their signs.
+fn stays_together(place: LineBreakContext) -> Option<bool> {
+    let is_inside = place.before.is_ascii_graphic() && place.after.is_ascii_graphic();
+    (is_inside && place.before != '-').then_some(false)
 }
 
 /// A single line in one style, such as a bullet.
-fn set_line(tools: &mut Tools, text: &str, style: &Style, scale: f64) -> Layout<Ink> {
-    let setting = setting(&mut tools.fonts.collection, style, scale);
+fn set_line(tools: &mut Tools, text: &str, style: &Style, scale: f64, is_google: bool) -> Layout<Ink> {
+    let setting = setting(&mut tools.fonts.collection, style, scale, is_google);
     let mut builder = tools.layouts.ranged_builder(&mut tools.fonts, text, 1.0, false);
     for property in properties(&setting, style, LineHeight::MetricsRelative(1.0), scale) {
         builder.push_default(property);
@@ -1096,7 +1166,7 @@ pub struct Label {
 
 impl Label {
     pub fn new(text: &str, style: &Style) -> Label {
-        let layout = with_tools(|tools| set_line(tools, text, style, 1.0));
+        let layout = with_tools(|tools| set_line(tools, text, style, 1.0, false));
         Label { layout, text: text.to_owned() }
     }
 
@@ -1111,7 +1181,7 @@ impl Label {
     /// Draws it with its top left corner at the origin.
     pub fn draw(&self, canvas: &mut dyn Canvas, at: Transform) {
         for line in self.layout.lines() {
-            draw_line(canvas, &line, &self.text, at, 0.0, false);
+            draw_line(canvas, &line, &self.text, at, Manner::default());
         }
     }
 }
