@@ -180,7 +180,9 @@ pub struct Text {
     pub chart: &'static str,
     pub chart_note: &'static str,
     pub media: &'static str,
+    pub play: &'static str,
     pub media_note: &'static str,
+    pub media_missing: &'static str,
     pub unknown: &'static str,
     pub unknown_note: &'static str,
 
@@ -379,7 +381,9 @@ static ENGLISH: Text = Text {
     chart: "Chart",
     chart_note: "Charts can be moved and resized. Their numbers can only be changed in PowerPoint.",
     media: "Video or sound",
-    media_note: "It stays in the file, but it does not play here.",
+    play: "Play",
+    media_note: "A double-click plays it as well. While presenting, one click is enough.",
+    media_missing: "It cannot be played, as it is not in the file itself.",
     unknown: "Something else",
     unknown_note: "QuickSlides cannot show or change this. It stays in the file as it is.",
 
@@ -558,7 +562,9 @@ static TRADITIONAL_CHINESE: Text = Text {
     chart: "圖表",
     chart_note: "圖表可以移動和縮放，數字則要用 PowerPoint 修改。",
     media: "影片或聲音",
-    media_note: "內容會保留在檔案裡，但在這裡不會播放。",
+    play: "播放",
+    media_note: "按兩下也可以播放。播放簡報時，按一下就好。",
+    media_missing: "影片或聲音不在這個檔案裡，所以無法播放。",
     unknown: "其他內容",
     unknown_note: "QuickSlides 無法顯示或修改這個內容，它會原封不動留在檔案裡。",
 

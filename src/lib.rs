@@ -15,6 +15,7 @@
 //! - `open`: files of all kinds. `ppt` (with `ppt_shapes`) and `odp` (with `odp_shapes`,
 //!   `odp_paths` and `svm`) read those of other programs, and `convert` makes new ones of them
 //! - `export`, `job`: PDF and pictures, made in the background
+//! - `media`, `player`: videos and sounds, and what plays them
 //! - `app`: the window, made of the slides at the left (`strip`), the slide itself (`stage`, with
 //!   `handles`), the panel at the right (`inspector`), and `show` for presenting
 //! - `document`: what is open right now, and everything the window can do with it
@@ -42,6 +43,7 @@ pub mod images;
 pub mod inspector;
 pub mod job;
 pub mod lang;
+pub mod media;
 pub mod metafile;
 pub mod numbers;
 pub mod odp;
@@ -51,6 +53,7 @@ pub mod open;
 pub mod package;
 pub mod pdf;
 pub mod pictures;
+pub mod player;
 pub mod ppt;
 pub mod ppt_shapes;
 pub mod raster;

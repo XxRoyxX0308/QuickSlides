@@ -5,7 +5,9 @@ use crate::deck::Deck;
 use crate::export;
 use crate::lang::Text;
 use crate::pictures::{Pictures, Place};
+use crate::player::{self, Player};
 use crate::render;
+use crate::scene::Scene;
 use crate::theme;
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Key, Modifiers, OpenUrl, PointerButton, Rect, Sense,
@@ -23,8 +25,8 @@ pub struct Show {
     is_black: bool,
     /// Digits of a slide to go to with Enter.
     number: String,
-    /// The links on the slide that is shown, and its place in the presentation.
-    links: Option<(usize, Links)>,
+    /// The slide that is shown: its place in the presentation, what is on it, and its links.
+    seen: Option<(usize, Scene, Links)>,
 }
 
 impl Show {
@@ -37,7 +39,7 @@ impl Show {
             slides.sort_unstable();
         }
         let at = slides.iter().position(|s| *s >= slide).unwrap_or(0);
-        Show { slides, at, is_black: false, number: String::new(), links: None }
+        Show { slides, at, is_black: false, number: String::new(), seen: None }
     }
 
     /// The slide that is shown. `None` at the end.
@@ -51,9 +53,10 @@ impl Show {
         ui: &mut egui::Ui,
         deck: &Deck,
         pictures: &mut Pictures,
+        player: &mut Player,
         t: &'static Text,
     ) -> bool {
-        let is_running = self.keys(ui);
+        let is_running = self.keys(ui, player);
         let area = ui.max_rect();
         let shape = (deck.size.0 / deck.size.1) as f32;
         let width = area.width().min(area.height() * shape);
@@ -61,9 +64,18 @@ impl Show {
         let response = ui.interact(area, egui::Id::unique("show"), Sense::click());
         // Where the mouse is, or was when it was clicked just now.
         let at = response.interact_pointer_pos().or(response.hover_pos());
-        let link = at.and_then(|at| self.link(deck, (at - frame.min) / (width / deck.size.0 as f32)));
+        let at = at.map(|at| (at - frame.min) / (width / deck.size.0 as f32));
+        self.look(deck);
+        let seen = self.seen.as_ref().filter(|_| !self.is_black);
+        let link = at.zip(seen).and_then(|(at, seen)| link(&seen.2, at));
+        let media = at.zip(seen).and_then(|(at, seen)| seen.1.media_at(at.x as f64, at.y as f64));
+        let opens = link.is_some() || media.is_some();
         if let Some(address) = link.as_ref().filter(|_| response.clicked_by(PointerButton::Primary)) {
             ui.ctx().open_url(OpenUrl::new_tab(address));
+        } else if let Some((shape, media)) = media.filter(|_| response.clicked_by(PointerButton::Primary))
+            && let Some(slide) = self.slide()
+        {
+            player.start(ui.ctx(), &deck.package, player::Place { slide: deck.id(slide), shape }, media);
         } else if response.clicked_by(PointerButton::Primary) {
             if self.slide().is_none() {
                 return self.end(ui);
@@ -94,6 +106,10 @@ impl Show {
                 pictures.play(ui.painter(), Place::Show(deck.id(slide)), deck, slide, frame);
             }
         }
+        self.look(deck);
+        if let Some((slide, scene, _)) = self.seen.as_ref().filter(|_| !self.is_black) {
+            player.show(ui, deck.id(*slide), scene, frame, area);
+        }
         if self.slide().is_none() {
             let at = pos2(area.center().x, area.top() + 40.0);
             let gray = Color32::from_gray(0x99);
@@ -104,7 +120,7 @@ impl Show {
         if still > POINTER_TIME {
             ui.ctx().set_cursor_icon(CursorIcon::None);
         } else {
-            if link.is_some() {
+            if opens {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             let left = std::time::Duration::from_secs_f32(POINTER_TIME - still + 0.1);
@@ -113,14 +129,16 @@ impl Show {
         true
     }
 
-    /// The address that a point of the slide leads to, if a browser or mail program can open it.
-    fn link(&mut self, deck: &Deck, at: Vec2) -> Option<String> {
-        let slide = self.slide().filter(|_| !self.is_black)?;
-        if self.links.as_ref().is_none_or(|known| known.0 != slide) {
-            self.links = Some((slide, render::links(&deck.scene(slide))));
+    /// Reads the slide that is shown, if it is another one than before.
+    fn look(&mut self, deck: &Deck) {
+        let slide = self.slide();
+        if self.seen.as_ref().map(|seen| seen.0) != slide {
+            self.seen = slide.map(|slide| {
+                let scene = deck.scene(slide);
+                let links = render::links(&scene);
+                (slide, scene, links)
+            });
         }
-        let link = self.links.as_ref()?.1.at(at.x, at.y)?;
-        link.is_safe().then(|| link.address.clone())
     }
 
     fn end(&self, ui: &egui::Ui) -> bool {
@@ -128,14 +146,14 @@ impl Show {
         false
     }
 
-    fn go(&mut self, step: isize) {
+    pub fn go(&mut self, step: isize) {
         if std::mem::take(&mut self.is_black) {
             return;
         }
         self.at = self.at.saturating_add_signed(step).min(self.slides.len());
     }
 
-    fn keys(&mut self, ui: &egui::Ui) -> bool {
+    fn keys(&mut self, ui: &egui::Ui, player: &mut Player) -> bool {
         let events = ui.input(|i| i.events.clone());
         for event in events {
             let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { continue };
@@ -143,6 +161,7 @@ impl Show {
                 continue;
             }
             match key {
+                Key::Escape if player.is_playing() => player.stop(),
                 Key::Escape => return false,
                 Key::Enter if !self.number.is_empty() => {
                     let number: usize = std::mem::take(&mut self.number).parse().unwrap_or(1);
@@ -170,4 +189,10 @@ impl Show {
         }
         true
     }
+}
+
+/// The address that a point of the slide leads to, if a browser or mail program can open it.
+fn link(links: &Links, at: Vec2) -> Option<String> {
+    let link = links.at(at.x, at.y)?;
+    link.is_safe().then(|| link.address.clone())
 }

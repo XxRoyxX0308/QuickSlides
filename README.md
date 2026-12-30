@@ -4,7 +4,7 @@ A simple program for Windows to view, edit and present slides, written in Rust.
 It opens PowerPoint and OpenDocument files, and saves PowerPoint files.
 
 Everything happens on your own computer. There is no account, no upload and
-nothing to pay.
+nothing to pay. Only videos on YouTube, and their covers, come from the internet.
 
 The interface is in English and Traditional Chinese. Switch with the globe menu
 at the top.
@@ -27,6 +27,11 @@ have the same height and break in the same places, and fonts that come inside th
 file are used without installing them. Google Slides loses some of its own spacing when
 it reads such a file again, so QuickSlides saves it in a way that stays the same there.
 
+Files from Canva look like they do there as well, with the same lines and outlines, and
+with the font that Canva uses for Chinese. Canva leaves the covers of videos out of the
+file, so QuickSlides gets them from YouTube. It also leaves out some things that nobody
+can bring back, such as the round corners of photos.
+
 PowerPoint gets some fonts from the internet. Two that many of its templates have,
 Selawik and Source Sans Pro, come with QuickSlides, so these slides look right on
 computers that do not have the fonts. Google Slides does not know them. A new file that
@@ -48,6 +53,7 @@ right one.
 - Paste text and pictures from other programs, or drop pictures on a slide
 - Start with one of six designs
 - Write notes, and present on the whole screen
+- Play videos and sounds right on the slide, from the file or from YouTube
 - Export as PDF, in which text can be selected, or as pictures
 - Undo everything
 
@@ -69,6 +75,7 @@ right one.
 | The same with keys | `Ctrl+Shift+C`, then `Ctrl+Shift+V` |
 | Turn text into a link | Select it, and press `Ctrl+K` |
 | Open a link | `Ctrl` + click |
+| Play a video or sound | Click it twice. A click next to it, or `Esc`, ends it |
 | Paste text, pictures and picture files | `Ctrl+V` |
 | Copy what is selected, or the slide | `Ctrl+D` |
 | Group, ungroup | `Ctrl+G`, `Ctrl+Shift+G` |
@@ -82,13 +89,15 @@ right one.
 | Present from the start, or from this slide | `F5`, `Shift+F5` |
 
 While presenting, click or press `Space` to go on and `Backspace` to go back. A
-click on a link opens it. Type a number and press `Enter` to jump to that slide.
-`B` makes the screen black, and `Esc` ends it.
+click on a link opens it, and a click on a video or sound plays it. Type a number
+and press `Enter` to jump to that slide. `B` makes the screen black, and `Esc` ends
+the video or the presentation.
 
 ## What it cannot do
 
-- Play animations, transitions, videos and sounds. They stay in the file. GIF pictures
-  do move, but not in exported files.
+- Play animations and transitions. They stay in the file. GIF pictures do move, and
+  videos play, but not in exported files.
+- Add videos and sounds, or start them by themselves
 - Change the numbers of a chart, or a SmartArt drawing. Both are shown, and can be
   moved and resized.
 - Show 3D, reflections and glow
@@ -157,6 +166,7 @@ the slides are drawn from there. This is why nothing gets lost.
 | `clipboard.rs` | What other programs have copied |
 | `pictures.rs` | Slides as pictures for the window |
 | `show.rs` | Presenting |
+| `media.rs`, `player.rs` | Videos and sounds, and what plays them |
 | `lang.rs` | All interface text, in every language |
 | `theme.rs`, `icon.rs`, `store.rs` | Looks, and what is remembered |
 
@@ -173,4 +183,6 @@ standard ECMA-376, in the version that comes with
 
 `assets/fonts` has [Selawik](https://github.com/microsoft/Selawik) by Microsoft and
 [Source Sans](https://github.com/adobe-fonts/source-sans) by Adobe, as they made them.
-Both are under the SIL Open Font License 1.1, which is in the same folder.
+[Noto Sans SC](https://github.com/notofonts/noto-cjk) by Google and Adobe is there as
+well, packed, and only with the letters and weights that are in use. All of them are
+under the SIL Open Font License 1.1, which is in the same folder.

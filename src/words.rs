@@ -6,6 +6,17 @@ use crate::shapes::{ANGLE, EMU};
 use crate::style::{Fill, Look};
 use crate::xml::Element;
 
+/// The program that a file comes from. Some set lines in their own way, and their files should look
+/// the same here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Maker {
+    /// This stands for all others, too.
+    #[default]
+    PowerPoint,
+    Google,
+    Canva,
+}
+
 /// The text of a shape or a table cell.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Words {
@@ -20,8 +31,7 @@ pub struct Words {
     pub columns: usize,
     pub column_gap: f64,
     pub fit: Fit,
-    /// Google Slides sets lines in its own way, and its files should look the same here.
-    pub is_google: bool,
+    pub maker: Maker,
 }
 
 impl Words {
@@ -169,7 +179,7 @@ pub struct Styles<'a> {
     /// The `a:bodyPr` of the shape, and those it is based on.
     pub bodies: Vec<&'a Element>,
     pub slide_number: usize,
-    pub is_google: bool,
+    pub maker: Maker,
 }
 
 const LEVELS: [&str; 9] = [
@@ -218,7 +228,7 @@ impl<'a> Styles<'a> {
             columns: attr("numCol").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 16),
             column_gap: number("spcCol", 0.0),
             fit: fit.unwrap_or(Fit::None),
-            is_google: self.is_google,
+            maker: self.maker,
         }
     }
 
@@ -361,7 +371,7 @@ impl<'a> Texts<'a, '_> {
         let link = link.and_then(|e| look.rel(e.attr("r:id")?)).filter(|rel| rel.is_outside);
         // What the file says about the letters of a link counts. Only links without a look of their
         // own get the one that the design has for links. Google Slides always says how links look.
-        let is_google = self.styles.is_google;
+        let is_google = self.styles.maker == Maker::Google;
         let keeps_color = is_google
             || own
                 .and_then(|e| e.child("a:hlinkClick")?.find("hlinkClr")?.attr("val"))

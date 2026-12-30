@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{film, folder, frame, picture};
+use common::{add_video, film, folder, frame, picture, two_colors};
 use eframe::egui::{
     CursorIcon, Event, ImeEvent, Key, Modifiers, OutputCommand, PointerButton, Pos2, Role, Vec2, pos2,
     vec2,
@@ -568,6 +568,56 @@ fn pictures_move_on_the_slide_and_while_presenting() {
     let scale = SIZE.x / 960.0;
     let at = pos2(400.0 * scale, (SIZE.y - 540.0 * scale) / 2.0 + 350.0 * scale);
     watch(&mut w, at);
+}
+
+/// There is no real window in the tests, so videos open in the browser instead.
+#[test]
+fn videos_play_after_a_click() {
+    const ADDRESS: &str = "https://youtu.be/test_window";
+    quickslides::media::add_cover("test_window", two_colors(160, 90, [[200, 30, 30]; 2]).bytes);
+    let mut w = Window::with_new("video");
+    w.press("New slide");
+    let place = frame(300.0, 200.0, 320.0, 180.0);
+    w.document().edit(|deck, slide| add_video(deck, slide, ADDRESS, place));
+    w.settle();
+    let opens = |w: &mut Window, click: &mut dyn FnMut(&mut Window)| {
+        click(w);
+        let commands = &w.harness.output().platform_output.commands;
+        commands.iter().any(|c| matches!(c, OutputCommand::OpenUrl(url) if url.url == ADDRESS))
+    };
+    let at = w.at(place.center());
+    let mut click = |w: &mut Window| {
+        w.button(at, true, Modifiers::NONE);
+        w.button(at, false, Modifiers::NONE);
+    };
+    // Time goes fast in the tests. The first click only selects it.
+    w.harness.ctx.options_mut(|options| options.input_options.max_double_click_delay = 2.0);
+    assert!(!opens(&mut w, &mut click));
+    assert!(opens(&mut w, &mut click));
+    w.harness.run_steps(2);
+    w.shot("video");
+    let play = |w: &mut Window| {
+        w.harness.get_by_label_contains("  Play").click();
+        w.harness.step();
+    };
+    assert!(opens(&mut w, &mut { play }));
+
+    w.key(Modifiers::SHIFT, Key::F5);
+    w.settle();
+    let scale = SIZE.x / 960.0;
+    let (x, y) = place.center();
+    let at = pos2(x as f32 * scale, (SIZE.y - 540.0 * scale) / 2.0 + y as f32 * scale);
+    w.harness.hover_at(at);
+    w.harness.run_steps(2);
+    assert_eq!(w.harness.output().platform_output.cursor_icon, CursorIcon::PointingHand);
+    let mut click = |w: &mut Window| {
+        w.button(at, true, Modifiers::NONE);
+        w.button(at, false, Modifiers::NONE);
+    };
+    assert!(opens(&mut w, &mut click));
+    // The slide is still there.
+    w.key(Modifiers::NONE, Key::Escape);
+    assert_eq!(w.document().slide(), 1);
 }
 
 /// Waits until a place has been red and blue, and red again.

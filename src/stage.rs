@@ -49,6 +49,8 @@ pub enum Action {
     Paste,
     /// Fill a picture placeholder.
     PickPicture(u32),
+    /// Play the video or sound of a shape.
+    Play(u32),
     /// Go forward or back by some slides.
     Go(i32),
 }
@@ -364,6 +366,13 @@ impl Stage {
                 click(document, hit, point, modifiers, actions);
                 if !was_typing && document.typing().is_some() {
                     self.typing_since = now;
+                }
+                if response.double_clicked()
+                    && let (Hit::Shape(top), scene) = (hit, document.scene())
+                    && let Some((id, _)) = scene.media_at(point.0, point.1)
+                    && scene.path(id).iter().any(|shape| shape.id == top)
+                {
+                    actions.push(Action::Play(id));
                 }
             }
         }

@@ -2,7 +2,7 @@
 
 use crate::deck::Deck;
 use crate::job::{Failure, Shared, other};
-use crate::{pdf, render};
+use crate::{media, pdf, render};
 use rayon::prelude::*;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -53,6 +53,7 @@ pub fn visible(deck: &Deck) -> Vec<usize> {
 }
 
 pub fn to_pdf(deck: &Deck, path: &Path, shared: &Shared) -> Result<PathBuf, Failure> {
+    media::load_covers(deck);
     let slides = visible(deck);
     let title = path.file_stem().unwrap_or_default().to_string_lossy();
     let bytes = pdf::write(deck, &slides, &title, |done| {
@@ -72,6 +73,7 @@ pub fn to_pictures(
     name: &str,
     shared: &Shared,
 ) -> Result<PathBuf, Failure> {
+    media::load_covers(deck);
     let folder = free_folder(folder, name);
     std::fs::create_dir_all(&folder).map_err(other)?;
     let slides = visible(deck);

@@ -10,8 +10,11 @@ use crate::inspector::{self, Inspector, Request};
 use crate::job::{Failure, Job};
 use crate::lang::{Lang, Text};
 use crate::open::{self, Opened};
+use crate::media;
 use crate::package::Problem;
 use crate::pictures::{Pictures, Place};
+use crate::player::{self, Player};
+use crate::scene::Body;
 use crate::show::Show;
 use crate::stage::{self, SHAPES, Stage};
 use crate::store::{Settings, Store};
@@ -97,6 +100,7 @@ pub struct QuickSlides {
     strip: Strip,
     inspector: Inspector,
     show: Option<Show>,
+    player: Player,
     /// Copied things, and the text that stands for them outside of this window.
     clip: Option<(Clip, String)>,
     /// Files that were copied in the Explorer and are about to be pasted.
@@ -115,6 +119,8 @@ pub struct QuickSlides {
 impl QuickSlides {
     pub fn new(ctx: &egui::Context, store: Option<Store>) -> QuickSlides {
         theme::apply(ctx);
+        let window = ctx.clone();
+        media::on_change(move || window.request_repaint());
         let settings = store.as_ref().map(Store::load).unwrap_or_default();
         QuickSlides {
             ctx: ctx.clone(),
@@ -128,6 +134,7 @@ impl QuickSlides {
             strip: Strip::default(),
             inspector: Inspector::default(),
             show: None,
+            player: Player::default(),
             clip: None,
             copied_files: Vec::new(),
             look: None,
@@ -550,7 +557,13 @@ impl QuickSlides {
         self.set_title();
         if let (Some(show), Some(document)) = (&mut self.show, &mut self.document) {
             let t = self.settings.lang.text();
-            if !show.show(ui, &document.deck, &mut self.pictures, t) {
+            let is_running =
+                show.show(ui, &document.deck, &mut self.pictures, &mut self.player, t);
+            for key in self.player.finish_frame(ui.ctx(), Some(&document.deck.package)) {
+                show.go(if key == Key::PageUp { -1 } else { 1 });
+            }
+            if !is_running {
+                self.player.stop();
                 // Go on working where the presentation ended.
                 if let Some(slide) = show.slide() {
                     document.go_to(slide);
@@ -576,6 +589,15 @@ impl QuickSlides {
         self.show_toast(ui);
         self.finish_change(ui);
         self.guard_close(ui);
+        self.player.finish_frame(ui.ctx(), self.document.as_ref().map(|d| &d.deck.package));
+    }
+
+    /// Plays the video or sound of a shape in the editor.
+    fn play(&mut self, id: u32) {
+        let Some(document) = &self.document else { return };
+        let Some(Body::Picture(_, Some(media))) = document.scene().shape(id).map(|s| &s.body) else { return };
+        let place = player::Place { slide: document.deck.id(document.slide()), shape: id };
+        self.player.start(&self.ctx, &document.deck.package, place, media);
     }
 
     /// Letting go of the mouse, leaving a text box or a pause in typing completes a change.
@@ -1012,6 +1034,7 @@ impl QuickSlides {
         let Some(document) = &mut self.document else { return };
         match self.inspector.show(ui, document, t, self.stage.brush.is_some()) {
             Some(Request::ReplacePicture(id)) => self.pick_picture(Purpose::Replace(id)),
+            Some(Request::Play(id)) => self.play(id),
             Some(Request::CopyLook) if self.stage.brush.take().is_none() => {
                 self.copy_look();
                 self.stage.brush = self.look.clone().map(Box::new);
@@ -1023,8 +1046,18 @@ impl QuickSlides {
     fn stage(&mut self, ui: &mut egui::Ui) {
         let t = self.text();
         let is_active = matches!(self.dialog, Dialog::None);
+        let area = ui.max_rect();
         let Some(document) = &mut self.document else { return };
-        for action in self.stage.show(ui, document, &mut self.pictures, t, is_active) {
+        let actions = self.stage.show(ui, document, &mut self.pictures, t, is_active);
+        // A click next to a video ends it, so that it never covers a menu.
+        if !is_active || ui.input(|i| i.pointer.any_pressed()) {
+            self.player.stop();
+        }
+        if self.player.is_playing() && document.has_slide() {
+            let slide = document.deck.id(document.slide());
+            self.player.show(ui, slide, document.scene(), self.stage.frame, area);
+        }
+        for action in actions {
             let Some(document) = &mut self.document else { return };
             match action {
                 stage::Action::Go(step) => {
@@ -1036,6 +1069,7 @@ impl QuickSlides {
                 stage::Action::Copy => self.copy(),
                 stage::Action::Paste => clipboard::read().into_iter().for_each(|c| self.paste_copied(c)),
                 stage::Action::PickPicture(id) => self.pick_picture(Purpose::Fill(id)),
+                stage::Action::Play(id) => self.play(id),
             }
         }
     }
@@ -1272,7 +1306,8 @@ impl QuickSlides {
 }
 
 impl eframe::App for QuickSlides {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.player.set_window(frame);
         self.draw(ui);
     }
 

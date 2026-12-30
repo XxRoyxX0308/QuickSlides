@@ -17,7 +17,7 @@ use crate::shapes::EMU;
 use crate::style::Fill;
 use crate::text::{GOOGLE_BASELINE, TextLayout, google_line, google_space, line_height};
 use crate::typing::{PARAGRAPH_ORDER, RUN_ORDER};
-use crate::words::{Align, Anchor, Direction, Fit, Gap, Paragraph, Style, Words, piece_text};
+use crate::words::{Align, Anchor, Direction, Fit, Gap, Maker, Paragraph, Style, Words, piece_text};
 use crate::xml::{Element, Node};
 
 /// Makes a presentation ready to be written.
@@ -25,7 +25,7 @@ pub fn prepare(deck: &mut Deck) {
     let is_own = made_by_quickslides(&deck.package);
     for slide in 0..deck.len() {
         let scene = deck.scene(slide);
-        if scene.is_google {
+        if scene.maker == Maker::Google {
             keep_places(deck, slide, &scene);
         } else if is_own {
             add_versions(deck, slide, &scene);

@@ -53,6 +53,13 @@ impl Image {
         &self.first
     }
 
+    /// Whether it is nothing but one color.
+    pub fn is_plain(&self) -> bool {
+        let pixels = self.first.data().as_chunks::<4>().0;
+        let is_same = |pixel: &[u8; 4]| pixel.iter().zip(pixels[0]).all(|(a, b)| a.abs_diff(b) < 4);
+        pixels.iter().all(is_same)
+    }
+
     /// A version that is not much larger than needed, so that small pictures look smooth.
     pub fn at_scale(&self, width: f32) -> &Pixmap {
         if width >= self.first.width() as f32 * 0.75 {

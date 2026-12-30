@@ -34,6 +34,8 @@ const LABEL: f32 = 92.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Request {
     ReplacePicture(u32),
+    /// Play the video or sound of a shape.
+    Play(u32),
     /// Take the look of the text for the next one that is clicked, or give it up again.
     CopyLook,
 }
@@ -71,7 +73,7 @@ impl Inspector {
             if count > 1 {
                 heading(ui, &t.several.replace("{count}", &count.to_string()));
             }
-            note(ui, document, t);
+            request = note(ui, document, t);
             if document.has_text() && self.text(ui, document, t, has_look) {
                 request = Some(Request::CopyLook);
             }
@@ -501,26 +503,32 @@ fn slide(ui: &mut egui::Ui, document: &mut Document, t: &'static Text) {
     }
 }
 
-/// Says why some things cannot be changed.
-fn note(ui: &mut egui::Ui, document: &Document, t: &'static Text) {
-    let Some(shape) = document.single() else { return };
-    let (name, text) = match shape.body {
+/// Says why some things cannot be changed, and plays videos and sounds.
+fn note(ui: &mut egui::Ui, document: &Document, t: &'static Text) -> Option<Request> {
+    let shape = document.single()?;
+    let mut request = None;
+    let (name, text) = match &shape.body {
         Body::Chart(_) => (t.chart, t.chart_note),
-        Body::Picture(_, true) => (t.media, t.media_note),
+        Body::Picture(_, Some(media)) if media.plays() => (t.media, t.media_note),
+        Body::Picture(_, Some(_)) => (t.media, t.media_missing),
         Body::Unknown => (t.unknown, t.unknown_note),
         _ if shape.is_substitute => (t.unknown, t.unknown_note),
-        _ => return,
+        _ => return None,
     };
     heading(ui, name);
+    if text == t.media_note && ui.button(format!("{}  {}", icon::PLAY, t.play)).clicked() {
+        request = Some(Request::Play(shape.id));
+    }
     soft(ui, text);
     gap(ui);
+    request
 }
 
 // ---- Shapes ----
 
 fn look(ui: &mut egui::Ui, document: &mut Document, t: &'static Text) {
     let has_look = |s: &&Shape| {
-        matches!(s.body, Body::Shape | Body::Line | Body::Picture(_, false)) && !s.is_substitute
+        matches!(s.body, Body::Shape | Body::Line | Body::Picture(_, None)) && !s.is_substitute
     };
     let ids: Vec<u32> = document.selected_shapes().filter(has_look).map(|s| s.id).collect();
     let Some(first) = ids.first().and_then(|id| document.scene().shape(*id)).cloned() else { return };
@@ -608,8 +616,8 @@ fn look(ui: &mut egui::Ui, document: &mut Document, t: &'static Text) {
 
 fn picture(ui: &mut egui::Ui, document: &mut Document, t: &'static Text) -> Option<Request> {
     let shape = document.single()?;
-    let Body::Picture(picture, is_media) = &shape.body else { return None };
-    let (id, is_media, crop) = (shape.id, *is_media, picture.crop);
+    let Body::Picture(picture, media) = &shape.body else { return None };
+    let (id, is_media, crop) = (shape.id, media.is_some(), picture.crop);
     let mut request = None;
     if !is_media {
         heading(ui, t.picture);

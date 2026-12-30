@@ -3,11 +3,12 @@
 
 use crate::chart::{self, Chart};
 use crate::colors::{Color, Palette};
+use crate::media::Media;
 use crate::package::Package;
 use crate::shapes::{self, ANGLE, EMU, Geometry};
 use crate::style::{Fill, Line, Look, Picture, Shadow};
 use crate::table::{self, Table};
-use crate::words::{Styles, Words, turn_of};
+use crate::words::{Maker, Styles, Words, turn_of};
 use crate::xml::Element;
 use std::sync::Arc;
 
@@ -23,8 +24,7 @@ pub struct Scene {
     pub colors: Vec<Color>,
     /// All colors by their names in the file.
     pub palette: Palette,
-    /// The file comes from Google Slides.
-    pub is_google: bool,
+    pub maker: Maker,
 }
 
 impl Scene {
@@ -58,6 +58,28 @@ impl Scene {
         let mut path = Vec::new();
         search(&self.shapes, id, &mut path);
         path
+    }
+
+    /// The videos and sounds from the back to the front, also those in groups.
+    pub fn media(&self) -> Vec<(&Shape, &Media)> {
+        fn search<'a>(shapes: &'a [Shape], found: &mut Vec<(&'a Shape, &'a Media)>) {
+            for shape in shapes {
+                if let Body::Picture(_, Some(media)) = &shape.body {
+                    found.push((shape, media));
+                }
+                search(shape.children(), found);
+            }
+        }
+        let mut found = Vec::new();
+        search(&self.shapes, &mut found);
+        found
+    }
+
+    /// The video or sound at a point of the slide, if it can be played, and the id of its shape.
+    pub fn media_at(&self, x: f64, y: f64) -> Option<(u32, &Media)> {
+        let media = self.media().into_iter().rev().filter(|(shape, media)| !shape.is_fixed && media.plays());
+        let mut places = media.map(|(shape, media)| (shape.id, media));
+        places.find(|(id, _)| self.place(*id).is_some_and(|place| place.contains(x, y)))
     }
 }
 
@@ -276,8 +298,8 @@ pub enum Body {
     Shape,
     /// A line or connector, which has no inside.
     Line,
-    /// The second value is true for videos and sounds.
-    Picture(Picture, bool),
+    /// Videos and sounds have a picture as well.
+    Picture(Picture, Option<Media>),
     Table(Table),
     Chart(Arc<Chart>),
     Group(Vec<Shape>),
@@ -298,7 +320,7 @@ struct Reader<'a> {
     presentation: Option<&'a Element>,
     table_styles: Option<&'a Element>,
     slide_number: usize,
-    is_google: bool,
+    maker: Maker,
 }
 
 /// Reads one slide, layout or master.
@@ -334,16 +356,20 @@ pub fn read(package: &Package, main: &str, slide: &str, number: usize, size: (f6
     ];
     scene.colors = DESIGN.iter().filter_map(|name| layers[0].look.palette.named(name)).collect();
     let table_styles = package.related(main, "tableStyles").and_then(|part| package.xml(&part));
-    let is_google = layers.last().is_some_and(|master| is_from_google(package, master.root));
+    let maker = match layers.last() {
+        Some(master) if is_from_google(package, master.root) => Maker::Google,
+        _ if is_from_canva(package) => Maker::Canva,
+        _ => Maker::PowerPoint,
+    };
     scene.palette = layers[0].look.palette.clone();
-    scene.is_google = is_google;
+    scene.maker = maker;
     let reader = Reader {
         package,
         layers,
         presentation: package.xml(main),
         table_styles,
         slide_number: number,
-        is_google,
+        maker,
     };
 
     scene.background = reader.background();
@@ -373,6 +399,15 @@ fn is_from_google(package: &Package, master: &Element) -> bool {
     let shapes = master.at(&["p:cSld", "p:spTree"]).into_iter().flat_map(Element::elements);
     let mut names = shapes.filter_map(|shape| identity(shape)?.attr("name"));
     names.any(|name| name.starts_with("Google Shape;"))
+}
+
+/// Canva notes its name in the file.
+pub fn is_from_canva(package: &Package) -> bool {
+    let notes = package.related("", "custom-properties").and_then(|part| package.xml(&part));
+    let mut notes = notes.into_iter().flat_map(|notes| notes.elements());
+    notes.any(|note| {
+        note.attr("name") == Some("Producer") && note.elements().any(|value| value.text() == "Canva")
+    })
 }
 
 /// A child by its name without prefix, as drawings in other parts use other prefixes.
@@ -532,11 +567,9 @@ impl<'a> Reader<'a> {
             "cxnSp" => shape.body = Body::Line,
             "pic" => {
                 let picture = part(e, "blipFill").and_then(|fill| look.picture(fill));
-                let media = e.elements().next().and_then(|nv| part(nv, "nvPr"));
-                let is_media = media.is_some_and(|m| {
-                    m.elements().any(|e| matches!(e.local(), "videoFile" | "audioFile" | "wavAudioFile"))
-                });
-                shape.body = picture.map_or(Body::Unknown, |p| Body::Picture(p, is_media));
+                let about = e.elements().next().and_then(|nv| part(nv, "nvPr"));
+                let media = about.and_then(|about| self.media(about, look));
+                shape.body = picture.map_or(Body::Unknown, |p| Body::Picture(p, media));
             }
             _ => {}
         }
@@ -570,12 +603,28 @@ impl<'a> Reader<'a> {
             .unwrap_or_default();
         let lines: Vec<&Element> = own.iter().filter_map(|p| p.child("a:ln")).collect();
         shape.line = look.line(&lines, reference("a:lnRef"));
+        // Canva draws outlines this way, although the file cannot say so.
+        let is_from_canva = self.maker == Maker::Canva && geometry("a:custGeom").is_some();
+        shape.line.iter_mut().for_each(|line| line.is_inside = is_from_canva);
         shape.shadow = look.shadow(own, reference("a:effectRef"));
         if shape.is_line() {
             shape.fill = Fill::None;
         }
         self.text(e, &layers, layer, look, &mut shape);
         shape
+    }
+
+    /// The video or sound behind a picture. Newer files say twice where it is.
+    fn media(&self, about: &Element, look: &Look) -> Option<Media> {
+        let is_media = |e: &&Element| matches!(e.local(), "videoFile" | "audioFile" | "wavAudioFile");
+        let places = [about.find("media"), Some(about.elements().find(is_media)?)];
+        let ids = places.into_iter().flatten().flat_map(|e| [e.attr("r:embed"), e.attr("r:link")]);
+        let rels = ids.flatten().filter_map(|id| look.rel(id));
+        let mut media = rels.filter_map(|rel| match rel.is_outside {
+            true => rel.target.starts_with("http").then(|| Media::Web(rel.target.clone())),
+            false => self.package.contains(&rel.target).then(|| Media::Part(rel.target.clone())),
+        });
+        Some(media.next().unwrap_or(Media::Unknown))
     }
 
     fn placeholder_kind(&self, ph: &Element, bases: &[&Element]) -> String {
@@ -618,7 +667,7 @@ impl<'a> Reader<'a> {
             bodies: bodies.iter().filter_map(|b| b.child("a:bodyPr")).collect(),
             // Slides show their number, and layouts the text that stands for it.
             slide_number: if layer == 0 || shape.placeholder.is_none() { self.slide_number } else { 0 },
-            is_google: self.is_google,
+            maker: self.maker,
         };
         shape.text_turn = body.child("a:bodyPr").map_or(0.0, turn_of);
         shape.words = Some(styles.words(body));
@@ -684,7 +733,7 @@ impl<'a> Reader<'a> {
                 italic: None,
                 bodies: Vec::new(),
                 slide_number: self.slide_number,
-                is_google: self.is_google,
+                maker: self.maker,
             };
             shape.body = Body::Table(table::read(table, &styles, self.table_styles));
         } else if let Some(chart) = data.elements().find(|e| e.name == "c:chart") {
@@ -701,7 +750,7 @@ impl<'a> Reader<'a> {
             let fill = data.find("pic").and_then(|pic| look.picture(part(pic, "blipFill")?));
             if let Some(picture) = fill.or_else(|| self.old_picture(data, look)) {
                 shape.geometry = shapes::preset("rect", &[], shape.frame.w, shape.frame.h);
-                shape.body = Body::Picture(picture, false);
+                shape.body = Body::Picture(picture, None);
             }
         }
     }

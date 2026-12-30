@@ -106,6 +106,8 @@ pub struct Line {
     pub join: Join,
     pub start: LineEnd,
     pub end: LineEnd,
+    /// All of it lies within the shape, and not half of it.
+    pub is_inside: bool,
 }
 
 impl Line {
@@ -118,6 +120,7 @@ impl Line {
             join: Join::Round,
             start: LineEnd::default(),
             end: LineEnd::default(),
+            is_inside: false,
         }
     }
 }
@@ -346,6 +349,7 @@ impl<'a> Look<'a> {
             join: join.unwrap_or(Join::Round),
             start: find("a:headEnd").map(line_end).unwrap_or_default(),
             end: find("a:tailEnd").map(line_end).unwrap_or_default(),
+            is_inside: false,
         })
     }
 

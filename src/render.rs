@@ -2,12 +2,13 @@
 
 use crate::canvas::{Area, Canvas, Links, Paint};
 use crate::colors::Color;
-use crate::images;
+use crate::images::{self, Image};
+use crate::media::{self, Media};
 use crate::package::Package;
 use crate::raster::{self, Moving, Raster};
 use crate::scene::{Body, Scene, Shape};
-use crate::shapes::Tone;
-use crate::style::{Cap, Fill, Gradient, GradientForm, Join, Line, LineEnd, Picture, Tip};
+use crate::shapes::{self, Tone};
+use crate::style::{Cap, Effects, Fill, Gradient, GradientForm, Join, Line, LineEnd, Picture, Tip};
 use crate::table::Table;
 use crate::text::TextLayout;
 use crate::words::{Piece, Style, Words};
@@ -93,6 +94,14 @@ pub fn draw(package: &Package, scene: &Scene, canvas: &mut dyn Canvas, at: Trans
     Painter { package, canvas, prompts: None, scale: 1.0, time: 0 }.slide(scene, at);
 }
 
+/// Where a picture goes to fill an area without being stretched.
+fn covering(image: &Image, area: Area) -> Area {
+    let (width, height) = (image.width as f32, image.height as f32);
+    let scale = (area.w / width).max(area.h / height);
+    let (w, h) = (width * scale, height * scale);
+    Area { x: area.x + (area.w - w) / 2.0, y: area.y + (area.h - h) / 2.0, w, h }
+}
+
 struct Painter<'a> {
     package: &'a Package,
     canvas: &'a mut dyn Canvas,
@@ -137,7 +146,8 @@ impl Painter<'_> {
         self.shadow(shape, at);
         match &shape.body {
             Body::Group(shapes) => {
-                shapes.iter().for_each(|shape| self.shape(shape, inside));
+                // Without prompts: files from Canva have an empty text box on top of every shape.
+                shapes.iter().for_each(|shape| self.content(shape, inside));
                 return;
             }
             Body::Table(table) => return self.table(table, shape, at),
@@ -161,21 +171,35 @@ impl Painter<'_> {
             }
             _ => {}
         }
+        let cover = match &shape.body {
+            Body::Picture(picture, Some(media)) => self.cover(picture, media),
+            _ => None,
+        };
         for outline in &shape.geometry.outlines {
             if outline.tone != Tone::Empty {
                 self.fill(&outline.path, &shape.fill, outline.tone, area, inside);
                 if let Body::Picture(picture, _) = &shape.body {
-                    self.clipped(&outline.path, inside, |painter| painter.put_picture(picture, area, inside));
+                    self.clipped(&outline.path, inside, |painter| match &cover {
+                        Some(cover) => painter.canvas.image(cover, covering(cover, area), inside),
+                        None => painter.put_picture(picture, area, inside),
+                    });
                 }
             }
         }
         if let Some(line) = &shape.line {
             for outline in shape.geometry.outlines.iter().filter(|o| o.has_line) {
-                self.line(&outline.path, line, inside);
+                if line.is_inside && is_closed(&outline.path) {
+                    // Twice as wide, and without the outer half.
+                    let dash = line.dash.iter().map(|part| part / 2.0).collect();
+                    let line = Line { width: line.width * 2.0, dash, ..line.clone() };
+                    self.clipped(&outline.path, inside, |painter| painter.line(&outline.path, &line, inside));
+                } else {
+                    self.line(&outline.path, line, inside);
+                }
             }
         }
-        if let Body::Picture(_, true) = &shape.body {
-            self.play_sign(area, inside);
+        if let Body::Picture(_, Some(_)) = &shape.body {
+            self.play_sign(area, cover.is_some(), inside);
         }
         if let Some(words) = &shape.words {
             self.words(words, shape, at);
@@ -362,11 +386,32 @@ impl Painter<'_> {
     }
 
     /// Marks videos and sounds, which do not play here.
-    fn play_sign(&mut self, area: Area, at: Transform) {
-        let size = (area.w.min(area.h) * 0.16).clamp(6.0, 36.0);
+    /// The picture of a video on YouTube, if the file has only an empty area for it.
+    fn cover(&self, picture: &Picture, media: &Media) -> Option<Arc<Image>> {
+        let name = media.youtube()?;
+        let own = self.package.bytes(&picture.part);
+        let own = own.and_then(|file| images::open(&file, &Effects::default()));
+        if own.is_some_and(|own| !own.is_plain()) {
+            return None;
+        }
+        images::open(&media::cover(name)?, &Effects::default())
+    }
+
+    /// The red sign is the one of YouTube.
+    fn play_sign(&mut self, area: Area, is_youtube: bool, at: Transform) {
         let (x, y) = (area.x + area.w / 2.0, area.y + area.h / 2.0);
-        let dark = Paint::Solid(Color { a: 0.55, ..Color::BLACK });
-        if let Some(circle) = PathBuilder::from_circle(x, y, size) {
+        let mut size = (area.w.min(area.h) * 0.16).clamp(6.0, 36.0);
+        if is_youtube {
+            let (w, h) = (area.w * 0.088, area.w * 0.062);
+            let button = shapes::preset("roundRect", &[("adj".to_owned(), 24000.0)], w as f64, h as f64);
+            let red = Paint::Solid(Color::rgb(0xFF, 0x00, 0x33));
+            let at = at.pre_translate(x - w / 2.0, y - h / 2.0);
+            for outline in &button.outlines {
+                self.canvas.fill(&outline.path, &red, FillRule::Winding, at);
+            }
+            size = h * 0.42;
+        } else if let Some(circle) = PathBuilder::from_circle(x, y, size) {
+            let dark = Paint::Solid(Color { a: 0.55, ..Color::BLACK });
             self.canvas.fill(&circle, &dark, FillRule::Winding, at);
         }
         let mut sign = PathBuilder::new();
@@ -605,6 +650,10 @@ pub fn stroke_of(line: &Line) -> Stroke {
         miter_limit: 8.0,
         dash: StrokeDash::new(dash, 0.0),
     }
+}
+
+fn is_closed(path: &Path) -> bool {
+    path.segments().last() == Some(PathSegment::Close)
 }
 
 /// A path whose ends can be shortened, to make room for the tips of arrows.

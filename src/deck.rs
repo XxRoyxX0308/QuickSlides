@@ -49,6 +49,9 @@ impl Deck {
         let (width, height) = (side("cx").unwrap_or(9_144_000.0), side("cy").unwrap_or(6_858_000.0));
         let size = ((width / EMU).clamp(SIDE.0, SIDE.1), (height / EMU).clamp(SIDE.0, SIDE.1));
         crate::embedded::load(&package, &main);
+        if crate::scene::is_from_canva(&package) {
+            crate::text::add_canva_font();
+        }
         let mut deck = Deck { package, main, size, slides: Vec::new() };
         deck.find_slides();
         crate::google::take_back(&mut deck);

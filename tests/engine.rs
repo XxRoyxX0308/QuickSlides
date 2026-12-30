@@ -3,13 +3,14 @@
 
 mod common;
 
-use common::{film, frame, new_deck, picture, reopen};
+use common::{add_video, film, frame, new_deck, picture, reopen, two_colors};
 use quickslides::blank::{self, DESIGNS};
 use quickslides::canvas::{Area, Canvas, Letters, Paint};
 use quickslides::colors::Color;
 use quickslides::deck::{Deck, History};
 use quickslides::edit::{LineChange, Order, Target};
 use quickslides::images::Image;
+use quickslides::media::{self, Media};
 use quickslides::package::Package;
 use quickslides::render;
 use quickslides::scene::{Body, Frame};
@@ -647,6 +648,82 @@ fn lines_and_highlights_are_the_same_for_all_letters() {
     let highlights = fills(mixed, &larger, yellow);
     let [first, second] = highlights[..] else { panic!("{highlights:?}") };
     assert_eq!((first.top(), first.bottom()), (second.top(), second.bottom()));
+}
+
+#[test]
+fn videos_have_a_cover() {
+    const ADDRESS: &str = "https://www.youtube.com/watch?v=test_engine";
+    let mut deck = new_deck();
+    media::add_cover("test_engine", two_colors(160, 90, [[200, 30, 30], [30, 30, 200]]).bytes);
+    let id = add_video(&mut deck, 0, ADDRESS, frame(100.0, 100.0, 320.0, 180.0));
+    let mut deck = reopen(&deck);
+    let color = |deck: &Deck, x| pixel(deck, 0, x, 120.0);
+    assert_eq!((color(&deck, 110.0), color(&deck, 410.0)), (RED, Color::rgb(30, 30, 200)));
+    let scene = deck.scene(0);
+    let web = Media::Web(ADDRESS.to_owned());
+    assert_eq!(scene.media_at(110.0, 110.0), Some((id, &web)));
+    assert_eq!(scene.media_at(90.0, 110.0), None);
+    // The cover is not stretched. In a square, its sides are missing.
+    deck.set_frame(0, id, frame(100.0, 100.0, 180.0, 180.0));
+    assert_eq!((color(&deck, 188.0), color(&deck, 192.0)), (RED, Color::rgb(30, 30, 200)));
+    // The file itself has the gray picture as before, and a picture that somebody chose stays.
+    let part = deck.package.names().find(|name| name.starts_with("ppt/media/")).unwrap().to_owned();
+    assert_eq!(deck.package.bytes(&part).unwrap()[..], two_colors(64, 36, [[201; 3]; 2]).bytes);
+    deck.package.insert_bytes(&part, picture(64, 36).bytes, "image/png");
+    assert_eq!(color(&deck, 110.0), Color::rgb(220, 40, 40));
+
+    // A video in the file, as PowerPoint writes it.
+    let slide = deck.part(0).to_owned();
+    deck.package.insert_bytes("ppt/media/media1.mp4", vec![1, 2, 3], "video/mp4");
+    let rel = deck.package.relate(&slide, "http://schemas.microsoft.com/office/2007/relationships/media", "ppt/media/media1.mp4");
+    let more = format!(r#"<p:extLst><p:ext uri="{{x}}"><p14:media r:embed="{rel}"/></p:ext></p:extLst>"#);
+    deck.package.xml_mut(&slide).unwrap().walk_mut(&mut |e| {
+        if e.name == "p:nvPr" && e.child("a:videoFile").is_some() {
+            e.push(build(&more));
+        }
+    });
+    let scene = reopen(&deck).scene(0);
+    let (_, media) = scene.media_at(110.0, 110.0).unwrap();
+    assert_eq!(*media, Media::Part("ppt/media/media1.mp4".to_owned()));
+    assert!(media.plays_here() && !media.is_sound());
+}
+
+#[test]
+fn files_from_canva_look_like_there() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(50.0, 100.0, 400.0, 40.0), 36.0);
+    let line = r#"<a:p><a:pPr><a:lnSpc><a:spcPts val="5040"/></a:lnSpc></a:pPr><a:r><a:rPr sz="3600"><a:latin typeface="Arial"/></a:rPr><a:t>Tuba</a:t></a:r></a:p>"#;
+    deck.change_text(0, shape(id), |body| {
+        body.remove("a:p");
+        body.children.extend(build(&format!("<a:txBody>{line}{line}</a:txBody>")).children);
+    });
+    let outline = deck.add_shape(0, "rect", frame(500.0, 100.0, 200.0, 100.0));
+    deck.set_line(0, outline, LineChange::Color(Some(RED)));
+    deck.set_line(0, outline, LineChange::Width(10.0));
+    deck.set_fill(0, outline, None);
+    let path = r#"<a:custGeom><a:pathLst><a:path w="2" h="1"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="2" y="0"/></a:lnTo><a:lnTo><a:pt x="2" y="1"/></a:lnTo><a:lnTo><a:pt x="0" y="1"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#;
+    let part = deck.part(0).to_owned();
+    deck.package.xml_mut(&part).unwrap().walk_mut(&mut |e| {
+        if e.attr("prst") == Some("rect") && e.name == "a:prstGeom" && e.child("a:avLst").is_some() {
+            *e = build(path);
+        }
+    });
+    let step = |deck: &Deck| {
+        let mut lines = Lines(Vec::new());
+        render::draw(&deck.package, &reopen(deck).scene(0), &mut lines, Transform::identity());
+        assert_eq!(lines.0.len(), 2, "{:?}", lines.0);
+        lines.0[1].0 - lines.0[0].0
+    };
+    // Lines go around both sides of an edge.
+    assert!((step(&deck) - 50.4).abs() < 0.01);
+    assert_eq!((pixel(&deck, 0, 497.0, 150.0), pixel(&deck, 0, 503.0, 150.0)), (RED, RED));
+
+    let notes = r#"<Properties><property name="Producer"><vt:lpwstr>Canva</vt:lpwstr></property></Properties>"#;
+    deck.package.insert_xml("docProps/custom.xml", build(notes), "application/vnd.openxmlformats-officedocument.custom-properties+xml");
+    deck.package.relate("", "custom-properties", "docProps/custom.xml");
+    // There, a line has only whole pixels, which are 67 here, and outlines stay inside.
+    assert!((step(&deck) - 50.25).abs() < 0.01);
+    assert_eq!((pixel(&deck, 0, 497.0, 150.0), pixel(&deck, 0, 507.0, 150.0)), (Color::WHITE, RED));
 }
 
 #[test]

@@ -2,6 +2,7 @@
 
 use crate::deck::Deck;
 use crate::film::Timing;
+use crate::media;
 use crate::render::{Prompts, View};
 use crate::xml::Element;
 use eframe::egui::{self, Color32, ColorImage, Rect, TextureHandle, TextureOptions, pos2, vec2};
@@ -35,6 +36,8 @@ struct Key {
     width: u32,
     /// Empty places that say what goes there, except for the one with this id.
     prompts: Option<(Prompts, Option<u32>)>,
+    /// Goes up when there is a new picture for a video.
+    covers: u32,
 }
 
 impl PartialEq for Key {
@@ -46,7 +49,8 @@ impl PartialEq for Key {
         };
         same(&self.slide, &other.slide)
             && same(&self.rels, &other.rels)
-            && (self.index, self.width, self.prompts) == (other.index, other.width, other.prompts)
+            && (self.index, self.width, self.covers) == (other.index, other.width, other.covers)
+            && self.prompts == other.prompts
     }
 }
 
@@ -130,7 +134,8 @@ impl Pictures {
     ) -> Option<egui::TextureId> {
         self.receive();
         let (slide, rels) = deck.trees(index);
-        let key = Key { slide, rels, index, width: width.clamp(16, 8192), prompts };
+        let (width, covers) = (width.clamp(16, 8192), media::changes());
+        let key = Key { slide, rels, index, width, prompts, covers };
         let is_known = self.entries.get(&place).is_some_and(|entry| entry.key == key);
         if !is_known {
             // While a slide is being changed, what moves on it goes on.
