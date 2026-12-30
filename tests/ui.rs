@@ -687,6 +687,7 @@ fn a_click_on_its_frame_selects_a_text_box() {
 
 #[test]
 fn videos_can_be_reached_behind_text() {
+    quickslides::media::add_cover("test_behind", two_colors(160, 90, [[200, 30, 30]; 2]).bytes);
     let mut w = Window::with_new("video_behind");
     w.press("New slide");
     let place = frame(300.0, 200.0, 320.0, 180.0);

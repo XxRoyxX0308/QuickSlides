@@ -198,8 +198,8 @@ impl Painter<'_> {
                 }
             }
         }
-        if let Body::Picture(_, Some(_)) = &shape.body {
-            self.play_sign(area, cover.is_some(), inside);
+        if let Body::Picture(_, Some(media)) = &shape.body {
+            self.play_sign(area, media.youtube().is_some(), inside);
         }
         if let Some(words) = &shape.words {
             self.words(words, shape, at);
@@ -385,19 +385,16 @@ impl Painter<'_> {
         }
     }
 
-    /// Marks videos and sounds, which do not play here.
     /// The picture of a video on YouTube, if the file has only an empty area for it.
     fn cover(&self, picture: &Picture, media: &Media) -> Option<Arc<Image>> {
         let name = media.youtube()?;
-        let own = self.package.bytes(&picture.part);
-        let own = own.and_then(|file| images::open(&file, &Effects::default()));
-        if own.is_some_and(|own| !own.is_plain()) {
+        if !media::has_no_cover(self.package, &picture.part) {
             return None;
         }
         images::open(&media::cover(name)?, &Effects::default())
     }
 
-    /// The red sign is the one of YouTube.
+    /// Marks videos and sounds. The red sign is the one of YouTube.
     fn play_sign(&mut self, area: Area, is_youtube: bool, at: Transform) {
         let (x, y) = (area.x + area.w / 2.0, area.y + area.h / 2.0);
         let mut size = (area.w.min(area.h) * 0.16).clamp(6.0, 36.0);

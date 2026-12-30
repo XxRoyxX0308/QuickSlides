@@ -17,7 +17,7 @@ use quickslides::scene::{Body, Frame};
 use quickslides::style::{Fill, Tip};
 use quickslides::text::Spot;
 use quickslides::typing::{self, LetterChange, List, ParagraphChange};
-use quickslides::words::{Align, Anchor, Fit};
+use quickslides::words::{Align, Anchor, Fit, Style};
 use quickslides::xml::{Element, build};
 use std::sync::Arc;
 use tiny_skia::Transform;
@@ -656,7 +656,6 @@ fn videos_have_a_cover() {
     let mut deck = new_deck();
     media::add_cover("test_engine", two_colors(160, 90, [[200, 30, 30], [30, 30, 200]]).bytes);
     let id = add_video(&mut deck, 0, ADDRESS, frame(100.0, 100.0, 320.0, 180.0));
-    let mut deck = reopen(&deck);
     let color = |deck: &Deck, x| pixel(deck, 0, x, 120.0);
     assert_eq!((color(&deck, 110.0), color(&deck, 410.0)), (RED, Color::rgb(30, 30, 200)));
     let scene = deck.scene(0);
@@ -666,7 +665,21 @@ fn videos_have_a_cover() {
     // The cover is not stretched. In a square, its sides are missing.
     deck.set_frame(0, id, frame(100.0, 100.0, 180.0, 180.0));
     assert_eq!((color(&deck, 188.0), color(&deck, 192.0)), (RED, Color::rgb(30, 30, 200)));
-    // The file itself has the gray picture as before, and a picture that somebody chose stays.
+    // A file that is saved has the cover, so that others can see it, too.
+    let saved = reopen(&deck);
+    assert_eq!((color(&saved, 188.0), color(&saved, 192.0)), (RED, Color::rgb(30, 30, 200)));
+    let scene = saved.scene(0);
+    let Body::Picture(shown, Some(media)) = &scene.shape(id).unwrap().body else { panic!("a video") };
+    assert!(!media::has_no_cover(&saved.package, &shown.part) && *media == web);
+    // Google Slides knows no videos in files, so it gets a picture with a link.
+    let package = Package::read(&deck.write().unwrap()).unwrap();
+    let versions = package.xml(deck.part(0)).unwrap().find("AlternateContent").unwrap();
+    let [first, second] = ["mc:Choice", "mc:Fallback"].map(|name| versions.at(&[name, "p:pic"]).unwrap());
+    assert!(first.find("videoFile").is_some() && first.find("hlinkClick").is_none());
+    assert!(second.find("videoFile").is_none());
+    let link = second.find("hlinkClick").and_then(|link| link.attr("r:id")).unwrap();
+    assert_eq!(package.rel(deck.part(0), link).unwrap().target, ADDRESS);
+    // Here, the file has the gray picture as before, and a picture that somebody chose stays.
     let part = deck.package.names().find(|name| name.starts_with("ppt/media/")).unwrap().to_owned();
     assert_eq!(deck.package.bytes(&part).unwrap()[..], two_colors(64, 36, [[201; 3]; 2]).bytes);
     deck.package.insert_bytes(&part, picture(64, 36).bytes, "image/png");
@@ -931,10 +944,18 @@ fn google_gets_fonts_and_lines_that_it_knows() {
     assert_eq!(paragraph.at(&["a:pPr", "a:lnSpc", "a:spcPct"]).unwrap().attr("val"), Some("125000"));
     let runs: Vec<&Element> = paragraph.all("a:r").filter_map(|r| r.child("a:rPr")).collect();
     let font = |run: &Element| run.child("a:latin").unwrap().attr("typeface").unwrap().to_owned();
-    assert_eq!((font(runs[0]), font(runs[1])), ("Source Sans 3 Black".to_owned(), "Open Sans SemiBold".to_owned()));
-    // Bold would be less than black. The letters of the other font are wider.
+    assert_eq!((font(runs[0]), font(runs[1])), ("Source Sans 3 Black".to_owned(), "Noto Sans SemiBold".to_owned()));
+    // Bold would be less than black. The letters of the other font are wider, so they are closer
+    // together, and the text is just as wide.
     assert_eq!((runs[0].attr("b"), runs[0].attr("spc")), (Some("0"), None));
-    assert_eq!(runs[1].attr("spc"), Some("-66"));
+    let own = deck.scene(0).shape(id).unwrap().words.as_ref().unwrap().paragraphs[0].pieces[2].style.clone();
+    let width = |font: &str, spacing: f64| {
+        quickslides::text::width("two", &Style { latin: Some(font.to_owned()), spacing, ..own.clone() })
+    };
+    let spacing = runs[1].number("spc").unwrap() / 100.0;
+    assert!(spacing < -0.3, "{spacing}");
+    let widths = format!("{} SemiBold", quickslides::text::SANS_WIDTHS);
+    assert!((width("Selawik Semibold", 0.0) - width(&widths, spacing)).abs() < 0.05);
 
     // The box is wide enough for these letters, and grows to both sides when it is not.
     let width = |deck: &Deck| {
@@ -970,6 +991,76 @@ fn google_gets_fonts_and_lines_that_it_knows() {
     assert_eq!(again.root(0).to_bytes(), deck.root(0).to_bytes());
     assert!(again.scene(0).shape(id).unwrap().takes_text());
     keep(&deck, "google-fonts");
+}
+
+#[test]
+fn files_from_canva_look_the_same_in_google() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(50.0, 100.0, 170.0, 200.0), 36.0);
+    let paragraph = |inside: &str| {
+        format!(r#"<a:p><a:pPr algn="ctr"><a:lnSpc><a:spcPts val="5040"/></a:lnSpc></a:pPr>{inside}</a:p>"#)
+    };
+    let run = |text: &str, more: &str| {
+        let font = "Selawik";
+        format!(r#"<a:r><a:rPr sz="3600" b="1"{more}><a:latin typeface="{font}"/><a:ea typeface="{font}"/></a:rPr><a:t>{text}</a:t></a:r>"#)
+    };
+    // The second letter is a Chinese one, and after it are two signs that share their room.
+    let text = [
+        paragraph(&run("A\u{865F}\u{300D}\u{3002}", "")),
+        paragraph(""),
+        paragraph(&run("ab", r#" spc="500""#)),
+    ];
+    deck.change_text(0, shape(id), |body| {
+        body.remove("a:p");
+        body.children.extend(build(&format!("<a:txBody>{}</a:txBody>", text.concat())).children);
+    });
+    let notes = r#"<Properties><property name="Producer"><vt:lpwstr>Canva</vt:lpwstr></property></Properties>"#;
+    deck.package.insert_xml("docProps/custom.xml", build(notes), "application/vnd.openxmlformats-officedocument.custom-properties+xml");
+    deck.package.relate("", "custom-properties", "docProps/custom.xml");
+    let deck = reopen(&deck);
+
+    let saved = for_google(&deck, id);
+    let paragraphs: Vec<&Element> = saved.child("p:txBody").unwrap().all("a:p").collect();
+    let runs = |paragraph: &Element| -> Vec<(String, String, Option<String>)> {
+        let run = |run: &Element| {
+            let style = run.child("a:rPr").unwrap();
+            let [latin, asian] = ["a:latin", "a:ea"].map(|name| style.child(name).unwrap().attr("typeface").unwrap());
+            assert_eq!(latin, asian);
+            (run.child("a:t").unwrap().text(), latin.to_owned(), style.attr("spc").map(str::to_owned))
+        };
+        paragraph.all("a:r").map(run).collect()
+    };
+    let part = |text: &str, font: &str, space: Option<&str>| (text.to_owned(), font.to_owned(), space.map(str::to_owned));
+    const CHINESE: &str = "Noto Sans SC";
+    // A letter of the other font has as much room as the one here.
+    let own = deck.scene(0).shape(id).unwrap().words.as_ref().unwrap().paragraphs[0].pieces[0].style.clone();
+    let space = |letter: &str, usual: f64| {
+        let other = Style { latin: Some(quickslides::text::SANS_WIDTHS.to_owned()), ..own.clone() };
+        let more = quickslides::text::width(letter, &own) - quickslides::text::width(letter, &other);
+        assert!(more.abs() > 0.01);
+        ((usual + more) * 100.0).round().to_string()
+    };
+    assert_eq!(runs(paragraphs[0]), [
+        part("A", "Noto Sans", Some(&space("A", 0.0))),
+        part("\u{865F}", CHINESE, None),
+        part("\u{300D}", CHINESE, Some("-1800")),
+        part("\u{3002}", CHINESE, None),
+    ]);
+    // The space after the last letter would move the line to the left.
+    assert_eq!(runs(paragraphs[2]), [
+        part("a", "Noto Sans", Some(&space("a", 5.0))),
+        part("b", "Noto Sans", Some(&space("b", 0.0))),
+    ]);
+    // All lines are just as high, which are 67 pixels, and nothing is between them.
+    for paragraph in &paragraphs {
+        let value = |path: [&str; 2]| paragraph.child("a:pPr").unwrap().at(&path).unwrap().attr("val");
+        assert_eq!(value(["a:lnSpc", "a:spcPct"]), Some("116319"));
+        assert_eq!(value(["a:spcBef", "a:spcPts"]), Some("0"));
+    }
+    assert_eq!(paragraphs[1].child("a:endParaRPr").unwrap().attr("sz"), Some("3600"));
+    // It is all as before when it is open here again.
+    assert_eq!(reopen(&deck).root(0).to_bytes(), deck.root(0).to_bytes());
+    keep(&deck, "google-canva");
 }
 
 #[test]

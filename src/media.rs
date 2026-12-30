@@ -2,7 +2,9 @@
 //! only a gray area where such a video is, so its picture comes from the internet.
 
 use crate::deck::Deck;
-use crate::package::extension;
+use crate::images;
+use crate::package::{Package, extension};
+use crate::style::Effects;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -109,6 +111,12 @@ pub fn cover(name: &str) -> Option<Arc<[u8]>> {
     let name = name.to_owned();
     std::thread::spawn(move || finish(&name, load(&name)));
     None
+}
+
+/// Whether a file has only an empty area as the picture of a video.
+pub fn has_no_cover(package: &Package, picture: &str) -> bool {
+    let picture = package.bytes(picture).and_then(|file| images::open(&file, &Effects::default()));
+    picture.is_none_or(|picture| picture.is_plain())
 }
 
 /// Waits for the covers of all videos in a presentation, for a file that is made of it.

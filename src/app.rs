@@ -272,6 +272,8 @@ impl QuickSlides {
                 let _ = sender.send(Message::MissingFonts(number, missing));
                 ctx.request_repaint();
             }
+            // A file that is saved gets them, so do not wait until somebody looks at them.
+            crate::media::load_covers(&deck);
         });
     }
 

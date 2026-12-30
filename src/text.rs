@@ -10,6 +10,7 @@ use parley::style::{BaselineShift, VerticalAlign};
 use parley::editing::{Cursor, Selection};
 use parley::{Affinity, BaseDirection, FontContext, InlineBox, Language, Layout, LayoutContext, LineBreakContext};
 use flate2::read::ZlibDecoder;
+use skrifa::MetadataProvider;
 use std::cell::RefCell;
 use std::io::Read;
 use std::ops::Range;
@@ -181,7 +182,7 @@ fn register(fonts: &mut FontContext, name: &str, file: Arc<dyn AsRef<[u8]> + Sen
 
 /// PowerPoint gets some fonts from the internet, and many of its templates have them. The makers of
 /// these let everybody pass them on. The second one has all weights in one file.
-const OWN_FONTS: [(&str, &[&[u8]]); 2] = [
+const OWN_FONTS: [(&str, &[&[u8]]); 4] = [
     ("Selawik", &[
         include_bytes!("../assets/fonts/selawk.ttf"),
         include_bytes!("../assets/fonts/selawkl.ttf"),
@@ -192,10 +193,35 @@ const OWN_FONTS: [(&str, &[&[u8]]); 2] = [
         include_bytes!("../assets/fonts/SourceSansVariable-Roman.ttf"),
         include_bytes!("../assets/fonts/SourceSansVariable-Italic.ttf"),
     ]),
+    (SERIF_WIDTHS, &[include_bytes!("../assets/fonts/widths-serif.ttf")]),
+    (SANS_WIDTHS, &[include_bytes!("../assets/fonts/widths-sans.ttf")]),
 ];
+
+/// These say how wide letters are in Merriweather and Noto Sans, which Google Slides has instead of
+/// some other fonts. There is nothing to see in them, and the dot keeps them out of the list of fonts.
+pub const SERIF_WIDTHS: &str = ".Merriweather widths";
+pub const SANS_WIDTHS: &str = ".Noto Sans widths";
 
 pub fn has_font(name: &str) -> bool {
     with_tools(|tools| find_font(&mut tools.fonts.collection, name).is_some())
+}
+
+/// How wide a text is in one line, with the spaces at its end.
+pub fn width(text: &str, style: &Style) -> f64 {
+    with_tools(|tools| set_line(tools, text, style, 1.0, Maker::PowerPoint).full_width() as f64)
+}
+
+/// Whether a font has a sign for a letter. Fonts that are not on this computer have none.
+pub fn has_letter(font: &str, letter: char) -> bool {
+    with_tools(|tools| {
+        let FontContext { collection, source_cache, .. } = &mut tools.fonts;
+        let name = find_font(collection, font)?.family;
+        let family = collection.family_by_name(&name)?;
+        let info = family.default_font()?;
+        let file = info.load(Some(source_cache))?;
+        skrifa::FontRef::from_index(file.data(), info.index()).ok()?.charmap().map(letter)
+    })
+    .is_some_and(|glyph| glyph.to_u32() != 0)
 }
 
 struct Font {
@@ -383,7 +409,7 @@ fn canva_dot(ascent: f32) -> (f32, f32, f32) {
 /// The places where Canva draws two signs closer together, as browsers do: Chinese brackets, commas
 /// and full stops leave half of their room empty, and two of them in a row need only one such gap.
 /// Returns the bytes of the first sign of each pair.
-fn squeezed(text: &str) -> Vec<Range<usize>> {
+pub fn squeezed(text: &str) -> Vec<Range<usize>> {
     const OPEN: &str = "\u{3008}\u{300A}\u{300C}\u{300E}\u{3010}\u{3014}\u{3016}\u{FF08}\u{FF3B}\u{FF5B}";
     const CLOSE: &str = "\u{3009}\u{300B}\u{300D}\u{300F}\u{3011}\u{3015}\u{3017}\u{FF09}\u{FF3D}\u{FF5D}\
         \u{3001}\u{3002}\u{FF0C}\u{FF0E}\u{FF1A}\u{FF1B}";

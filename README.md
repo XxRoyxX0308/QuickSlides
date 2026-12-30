@@ -29,8 +29,12 @@ it reads such a file again, so QuickSlides saves it in a way that stays the same
 
 Files from Canva look like they do there as well, with the same lines and outlines, and
 with the font that Canva uses for Chinese. Canva leaves the covers of videos out of the
-file, so QuickSlides gets them from YouTube. It also leaves out some things that nobody
-can bring back, such as the round corners of photos.
+file, so QuickSlides gets them from YouTube, and saves them with it. It also leaves out some
+things that nobody can bring back, such as the round corners of photos.
+
+Google Slides makes the lines of files from Canva too high and does not know some of their
+fonts. A file that QuickSlides saves tells it where the lines are and which similar font to
+use, and videos become pictures there that link to them.
 
 PowerPoint gets some fonts from the internet. Two that many of its templates have,
 Selawik and Source Sans Pro, come with QuickSlides, so these slides look right on
@@ -184,5 +188,8 @@ standard ECMA-376, in the version that comes with
 `assets/fonts` has [Selawik](https://github.com/microsoft/Selawik) by Microsoft and
 [Source Sans](https://github.com/adobe-fonts/source-sans) by Adobe, as they made them.
 [Noto Sans SC](https://github.com/notofonts/noto-cjk) by Google and Adobe is there as
-well, packed, and only with the letters and weights that are in use. All of them are
-under the SIL Open Font License 1.1, which is in the same folder.
+well, packed, and only with the letters and weights that are in use. The two files with
+`widths` in their name are made of [Merriweather](https://github.com/EbenSorkin/Merriweather4)
+and [Noto Sans](https://github.com/notofonts/latin-greek-cyrillic), and only say how wide
+letters are. All of them are under the SIL Open Font License 1.1, which is in the same
+folder.
