@@ -10,6 +10,7 @@ use quickslides::colors::Color;
 use quickslides::deck::{Deck, History};
 use quickslides::edit::{LineChange, Order, Target};
 use quickslides::images::Image;
+use quickslides::package::Package;
 use quickslides::render;
 use quickslides::scene::{Body, Frame};
 use quickslides::style::{Fill, Tip};
@@ -23,7 +24,7 @@ use tiny_skia::Transform;
 fn keep(deck: &Deck, name: &str) {
     if let Some(folder) = std::env::var_os("QUICKSLIDES_FILES") {
         let path = std::path::Path::new(&folder).join(name).with_extension("pptx");
-        std::fs::write(path, deck.package.write().unwrap()).unwrap();
+        std::fs::write(path, deck.write().unwrap()).unwrap();
     }
 }
 
@@ -729,6 +730,132 @@ fn files_from_google_look_like_there() {
     let (new, old) = (&paragraphs[0].pieces[0].style, &paragraphs[0].pieces[1].style);
     assert!(new.link.is_some() && new.underline && new.color != old.color);
     keep(&deck, "google");
+}
+
+/// The only version of a shape that Google Slides looks at, out of a file that was saved.
+fn for_google(deck: &Deck, id: u32) -> Element {
+    let package = Package::read(&deck.write().unwrap()).unwrap();
+    let mut found = None;
+    package.xml(deck.part(0)).unwrap().walk(&mut |e| {
+        let own = |e: &Element| e.name == "p:sp" && e.find("cNvPr").and_then(|c| c.attr("id")) == Some(&id.to_string());
+        // The last version is the one for programs that do not know everything.
+        if own(e) {
+            found = Some(e.clone());
+        }
+    });
+    found.unwrap()
+}
+
+#[test]
+fn files_go_back_to_google_as_they_were() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(50.0, 100.0, 400.0, 40.0), 28.0);
+    let part = deck.part(0).to_owned();
+    let rel = deck.package.relate_outside(&part, "hyperlink", "https://example.com/");
+    let text = format!(
+        r#"<a:p><a:pPr><a:lnSpc><a:spcPct val="115000"/></a:lnSpc><a:spcBef><a:spcPts val="1000"/></a:spcBef><a:spcAft><a:spcPts val="1600"/></a:spcAft></a:pPr><a:r><a:rPr sz="2800"><a:uFill><a:noFill/></a:uFill><a:hlinkClick r:id="{rel}"/></a:rPr><a:t>Hello</a:t></a:r></a:p><a:p><a:r><a:rPr sz="2000"/><a:t>you</a:t></a:r></a:p>"#,
+    );
+    deck.change_text(0, shape(id), |body| {
+        body.remove("a:p");
+        body.children.extend(build(&format!("<a:txBody>{text}</a:txBody>")).children);
+    });
+    // Files of other programs are not touched.
+    let app = deck.package.rels("").into_iter().find(|rel| rel.kind == "extended-properties").unwrap();
+    deck.package.remove_rel("", &app.id);
+    let slide = |deck: &Deck| Package::read(&deck.write().unwrap()).unwrap().xml(&part).unwrap().to_bytes();
+    assert_eq!(slide(&deck), deck.root(0).to_bytes());
+
+    let master = deck.package.names().find(|name| name.ends_with("slideMaster1.xml")).unwrap().to_owned();
+    let tree = deck.package.xml_mut(&master).unwrap().child_mut("p:cSld").unwrap();
+    let named = r#"<p:sp><p:nvSpPr><p:cNvPr id="99" name="Google Shape;6;p1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>"#;
+    tree.child_mut("p:spTree").unwrap().push(build(named));
+    let saved = for_google(&deck, id);
+    let body = saved.child("p:txBody").unwrap();
+    let first = body.child("a:p").unwrap().child("a:pPr").unwrap();
+    let value = |path: [&str; 2]| first.at(&path).unwrap().attr("val").unwrap().to_owned();
+    // A line of 38.64 points has 52 pixels, which are 39 points. 16 points are 21 whole pixels.
+    assert_eq!(value(["a:lnSpc", "a:spcPct"]), "116071");
+    assert_eq!(value(["a:spcAft", "a:spcPts"]), "1575");
+    // The space above the first paragraph is 13 pixels, and goes to the 3.6 points at the edge.
+    assert_eq!(value(["a:spcBef", "a:spcPts"]), "0");
+    assert_eq!(body.child("a:bodyPr").unwrap().number("tIns"), Some((3.6 + 9.75) * 12700.0));
+
+    // The link has the color of the text, and the slide says so in the only way that works.
+    let map = |deck: &Deck| {
+        let package = Package::read(&deck.write().unwrap()).unwrap();
+        let map = package.xml(deck.part(0)).unwrap().at(&["p:clrMapOvr", "a:overrideClrMapping"]).cloned();
+        map.map(|map| (map.attr("hlink").unwrap().to_owned(), map.attr("tx1").unwrap().to_owned()))
+    };
+    assert_eq!(map(&deck), Some(("dk1".to_owned(), "dk1".to_owned())));
+    // It looks the same after opening it here, and nothing piles up.
+    let again = reopen(&deck);
+    let lines = |deck: &Deck| {
+        let mut lines = Lines(Vec::new());
+        render::draw(&deck.package, &deck.scene(0), &mut lines, Transform::identity());
+        lines.0
+    };
+    assert_eq!(lines(&deck), lines(&again));
+    assert_eq!(slide(&deck), slide(&again));
+    deck.change_text(0, shape(id), |body| typing::change_letters(body, None, &LetterChange::Color(RED)));
+    assert_eq!(map(&deck), None);
+}
+
+#[test]
+fn google_gets_fonts_and_lines_that_it_knows() {
+    let mut deck = new_deck();
+    let id = deck.add_text(0, frame(50.0, 100.0, 400.0, 100.0), 20.0);
+    let plain = deck.add_text(0, frame(50.0, 300.0, 400.0, 40.0), 20.0);
+    write(&mut deck, 0, shape(plain), "Plain");
+    let text = r#"<a:p><a:pPr><a:lnSpc><a:spcPts val="3000"/></a:lnSpc></a:pPr><a:r><a:rPr sz="2000" b="1"><a:latin typeface="Source Sans Pro Black"/></a:rPr><a:t>One</a:t></a:r><a:br/><a:r><a:rPr sz="2000"><a:latin typeface="Selawik Semibold"/></a:rPr><a:t>two</a:t></a:r></a:p>"#;
+    deck.change_text(0, shape(id), |body| {
+        body.remove("a:p");
+        body.children.extend(build(&format!("<a:txBody>{text}</a:txBody>")).children);
+    });
+    let saved = for_google(&deck, id);
+    let paragraph = saved.find("a:p").or_else(|| saved.find("p")).unwrap();
+    // 30 points are 1.25 times the usual height, and Google Slides would make 36 points of it.
+    assert_eq!(paragraph.at(&["a:pPr", "a:lnSpc", "a:spcPct"]).unwrap().attr("val"), Some("125000"));
+    let runs: Vec<&Element> = paragraph.all("a:r").filter_map(|r| r.child("a:rPr")).collect();
+    let font = |run: &Element| run.child("a:latin").unwrap().attr("typeface").unwrap().to_owned();
+    assert_eq!((font(runs[0]), font(runs[1])), ("Source Sans 3 Black".to_owned(), "Open Sans SemiBold".to_owned()));
+    // Bold would be less than black. The letters of the other font are wider.
+    assert_eq!((runs[0].attr("b"), runs[0].attr("spc")), (Some("0"), None));
+    assert_eq!(runs[1].attr("spc"), Some("-66"));
+
+    // The box is wide enough for these letters, and grows to both sides when it is not.
+    let width = |deck: &Deck| {
+        let saved = for_google(deck, id);
+        let place = saved.at(&["p:spPr", "a:xfrm"]).unwrap();
+        let (off, ext) = (place.child("a:off").unwrap(), place.child("a:ext").unwrap());
+        (off.number("x").unwrap() / 12700.0, ext.number("cx").unwrap() / 12700.0)
+    };
+    assert_eq!(width(&deck), (50.0, 400.0));
+    let mut narrow = deck.clone();
+    narrow.change_text(0, shape(id), |body| {
+        typing::change_paragraphs(body, 0, 0, typing::ParagraphChange::Align(Align::Center));
+        body.child_mut("a:bodyPr").unwrap().children.clear();
+    });
+    let lines = |deck: &Deck| {
+        let scene = deck.scene(0);
+        let found = scene.shape(id).unwrap();
+        let layout = render::lay_out(found.words.as_ref().unwrap(), found.text_area);
+        (layout.width, layout.baselines(0).count())
+    };
+    let tight = lines(&narrow).0 + 15.0;
+    narrow.set_frame(0, id, frame(50.0, 100.0, tight, 100.0));
+    assert_eq!(lines(&narrow).1, 2);
+    let (x, w) = width(&narrow);
+    assert!(w > tight && about(x + w / 2.0, 50.0 + tight / 2.0), "{x} {w}");
+
+    // Other programs see what is here, and there is only one version once the file is open.
+    let package = Package::read(&deck.write().unwrap()).unwrap();
+    let mut versions = 0;
+    package.xml(deck.part(0)).unwrap().walk(&mut |e| versions += (e.name == "mc:AlternateContent") as usize);
+    assert_eq!(versions, 1);
+    let again = reopen(&deck);
+    assert_eq!(again.root(0).to_bytes(), deck.root(0).to_bytes());
+    assert!(again.scene(0).shape(id).unwrap().takes_text());
+    keep(&deck, "google-fonts");
 }
 
 #[test]

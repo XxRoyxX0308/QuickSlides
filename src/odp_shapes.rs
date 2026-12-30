@@ -289,9 +289,16 @@ fn placeholder(e: &Element, page: &Page, texts: &mut usize) -> Option<(&'static 
 }
 
 fn thing(e: &Element, page: &Page, texts: &mut usize) -> Option<Thing> {
+    let class = e.attr("presentation:class");
+    // PowerPoint puts its layouts into masters. The text in places for pictures and other things
+    // only says what to do there.
+    let is_prompt = page.is_master && e.child("draw:text-box").is_some() && matches!(
+        class,
+        Some("graphic" | "object" | "chart" | "table" | "orgchart")
+    );
     let is_unseen = matches!(e.attr("draw:display"), Some("none" | "printer"))
-        || matches!(e.attr("presentation:class"), Some("notes" | "page" | "handout" | "header"));
-    if is_unseen {
+        || matches!(class, Some("notes" | "page" | "handout" | "header"));
+    if is_unseen || is_prompt {
         return None;
     }
     let child_text = |name: &str| e.child(name).map(Element::text).unwrap_or_default();

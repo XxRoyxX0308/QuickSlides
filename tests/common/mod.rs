@@ -23,7 +23,7 @@ pub fn new_deck() -> Deck {
 
 /// Saves a presentation and opens it again.
 pub fn reopen(deck: &Deck) -> Deck {
-    let bytes = deck.package.write().unwrap();
+    let bytes = deck.write().unwrap();
     Deck::new(Package::read(&bytes).unwrap()).unwrap()
 }
 

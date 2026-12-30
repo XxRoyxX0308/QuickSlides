@@ -332,7 +332,6 @@ impl QuickSlides {
             deck.set_ending(&ending.to_string_lossy().to_lowercase());
         }
         let saved = deck
-            .package
             .write()
             .and_then(|bytes| export::save(&path, &bytes).map_err(|error| error.to_string()));
         match saved {

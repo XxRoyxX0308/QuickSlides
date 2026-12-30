@@ -72,6 +72,11 @@ struct Block {
     y: f32,
     /// How far lines are moved, for text in several columns.
     moved: Vec<(f32, f32)>,
+    /// How far lines are moved to the right because of the spaces at their ends, and down because
+    /// letters of different kinds make a line higher, although its height is fixed.
+    shifts: Vec<(f32, f32)>,
+    /// The height of every line, if it is fixed.
+    fixed: Option<f32>,
     bullet: Option<(Layout<Ink>, String, f32)>,
     line: Gap,
     is_google: bool,
@@ -116,6 +121,11 @@ fn with_tools<T>(work: impl FnOnce(&mut Tools) -> T) -> T {
         let tools = tools.get_or_insert_with(|| {
             let shared = FONTS.get_or_init(|| {
                 let mut fonts = FontContext::new();
+                for (name, files) in OWN_FONTS {
+                    if fonts.collection.family_id(name).is_none() {
+                        files.iter().for_each(|file| register(&mut fonts, name, Arc::new(*file)));
+                    }
+                }
                 // All threads share what one of them has loaded.
                 fonts.collection.make_shared();
                 fonts.source_cache.make_shared();
@@ -141,11 +151,28 @@ pub fn font_names() -> Vec<String> {
 
 /// Takes in a font from a file, for all texts from now on.
 pub fn add_font(name: &str, file: Vec<u8>) {
-    let info = FontInfoOverride { family_name: Some(name), ..FontInfoOverride::default() };
-    with_tools(|tools| {
-        tools.fonts.collection.register_fonts(Blob::new(Arc::new(file)), Some(info));
-    });
+    with_tools(|tools| register(&mut tools.fonts, name, Arc::new(file)));
 }
+
+fn register(fonts: &mut FontContext, name: &str, file: Arc<dyn AsRef<[u8]> + Send + Sync>) {
+    let info = FontInfoOverride { family_name: Some(name), ..FontInfoOverride::default() };
+    fonts.collection.register_fonts(Blob::new(file), Some(info));
+}
+
+/// PowerPoint gets some fonts from the internet, and many of its templates have them. The makers of
+/// these let everybody pass them on. The second one has all weights in one file.
+const OWN_FONTS: [(&str, &[&[u8]]); 2] = [
+    ("Selawik", &[
+        include_bytes!("../assets/fonts/selawk.ttf"),
+        include_bytes!("../assets/fonts/selawkl.ttf"),
+        include_bytes!("../assets/fonts/selawksb.ttf"),
+        include_bytes!("../assets/fonts/selawkb.ttf"),
+    ]),
+    ("Source Sans Pro", &[
+        include_bytes!("../assets/fonts/SourceSansVariable-Roman.ttf"),
+        include_bytes!("../assets/fonts/SourceSansVariable-Italic.ttf"),
+    ]),
+];
 
 pub fn has_font(name: &str) -> bool {
     with_tools(|tools| find_font(&mut tools.fonts.collection, name).is_some())
@@ -157,24 +184,23 @@ struct Font {
     width: Option<FontWidth>,
 }
 
-/// Files know some fonts by names such as `Calibri Light`, which are a family and a weight.
-fn find_font(fonts: &mut Collection, name: &str) -> Option<Font> {
-    let name = name.trim().trim_start_matches('@');
-    if fonts.family_id(name).is_some() {
-        return Some(Font { family: name.to_owned(), weight: None, width: None });
-    }
+/// Takes a name such as `Calibri Light` apart, into a family and a weight.
+fn with_weight(name: &str) -> Option<(&str, FontWeight)> {
     const ENDS: [(&str, f32); 9] = [
         (" ExtraLight", 200.0), (" Light", 300.0), (" Semilight", 350.0), (" Medium", 500.0),
         (" Semibold", 600.0), (" SemiBold", 600.0), (" Demi", 600.0), (" Black", 900.0),
         (" Heavy", 900.0),
     ];
-    for (end, weight) in ENDS {
-        if let Some(family) = name.strip_suffix(end)
-            && fonts.family_id(family).is_some()
-        {
-            let weight = Some(FontWeight::new(weight));
-            return Some(Font { family: family.to_owned(), weight, width: None });
-        }
+    ENDS.iter().find_map(|(end, weight)| Some((name.strip_suffix(end)?, FontWeight::new(*weight))))
+}
+
+fn find_font(fonts: &mut Collection, name: &str) -> Option<Font> {
+    let name = name.trim().trim_start_matches('@');
+    if fonts.family_id(name).is_some() {
+        return Some(Font { family: name.to_owned(), weight: None, width: None });
+    }
+    if let Some((family, weight)) = with_weight(name).filter(|found| fonts.family_id(found.0).is_some()) {
+        return Some(Font { family: family.to_owned(), weight: Some(weight), width: None });
     }
     let family = name.strip_suffix(" Narrow").filter(|family| fonts.family_id(family).is_some())?;
     Some(Font { family: family.to_owned(), weight: None, width: Some(FontWidth::CONDENSED) })
@@ -230,7 +256,10 @@ fn setting(fonts: &mut Collection, style: &Style, scale: f64, is_google: bool) -
                 }
                 families.push(named(font.family));
             }
-            None if index == 0 => families.push(FontFamilyName::named(similar_font(name))),
+            None if index == 0 => {
+                weight = with_weight(name.trim()).map(|(_, weight)| weight);
+                families.push(FontFamilyName::named(similar_font(name)));
+            }
             None => {}
         }
     }
@@ -251,10 +280,11 @@ fn setting(fonts: &mut Collection, style: &Style, scale: f64, is_google: bool) -
     let size = style.size * scale * if raised { 0.66 } else { 1.0 };
     Setting {
         families,
-        weight: if style.bold {
-            FontWeight::BOLD
-        } else {
-            weight.unwrap_or(FontWeight::NORMAL)
+        // Bold letters of a font such as `Arial Black` are not less heavy than others.
+        weight: match weight {
+            Some(weight) if !style.bold || weight.value() > FontWeight::BOLD.value() => weight,
+            _ if style.bold => FontWeight::BOLD,
+            _ => FontWeight::NORMAL,
         },
         width: width.unwrap_or(FontWidth::NORMAL),
         size: size.max(0.5) as f32,
@@ -288,15 +318,25 @@ fn properties(setting: &Setting, style: &Style, line: LineHeight, scale: f64) ->
 }
 
 /// The height of a line in a style, at normal spacing.
-fn line_height(size: f64) -> f64 {
+pub fn line_height(size: f64) -> f64 {
     size * 1.2
 }
 
 /// Google Slides gives lines the same height in all fonts, and puts all letters this far below the
 /// top of their line, as a share of their size. Lines and gaps have whole pixels, which are 3/4 of
 /// a point.
-const GOOGLE_BASELINE: f32 = 0.96;
+pub const GOOGLE_BASELINE: f32 = 0.96;
 const PIXEL: f64 = 0.75;
+
+/// How high a line is in Google Slides, for letters of this size.
+pub fn google_line(size: f64, share: f64) -> f64 {
+    (line_height(size) * share / PIXEL).round() * PIXEL
+}
+
+/// How large the space around a paragraph is in Google Slides.
+pub fn google_space(gap: Gap, size: f64) -> f64 {
+    (points(gap, size) / PIXEL).floor() * PIXEL
+}
 
 fn points(gap: Gap, size: f64) -> f64 {
     match gap {
@@ -386,7 +426,8 @@ impl TextLayout {
 
     fn moved(block: &Block, line: usize) -> (f32, f32) {
         let (x, y) = block.moved.get(line).copied().unwrap_or_default();
-        (block.x + x, block.y + y)
+        let (right, down) = block.shifts.get(line).copied().unwrap_or_default();
+        (block.x + x + right, block.y + y + down)
     }
 
     /// All lines, each with its paragraph, its number in there, and the transform to its place.
@@ -395,6 +436,18 @@ impl TextLayout {
             block.layout.lines().enumerate().map(move |(index, line)| {
                 let (x, y) = TextLayout::moved(block, index);
                 (block, index, line, at.pre_translate(x, y))
+            })
+        })
+    }
+
+    /// The lines of a paragraph: where their baselines are, seen from the top of the area, and how
+    /// high they are.
+    pub fn baselines(&self, paragraph: usize) -> impl Iterator<Item = (f64, f64)> {
+        self.blocks.get(paragraph).into_iter().flat_map(|block| {
+            block.layout.lines().enumerate().map(|(index, line)| {
+                let top = block.y + block.shifts.get(index).map_or(0.0, |shift| shift.1);
+                let own = top + line.metrics().baseline + block.baseline_shift(&line);
+                (self.origin.1 + own as f64, block.line_height(&line) as f64)
             })
         })
     }
@@ -488,7 +541,7 @@ impl TextLayout {
             }
             // An empty paragraph in the middle shows that it is chosen, too.
             if block.text.text.is_empty() && from.paragraph < to.paragraph {
-                let height = block.layout.height() as f64;
+                let height = block.height() as f64;
                 areas.push(self.corners(block, 0, [0.0, 0.0, height * 0.3, height]));
             }
         }
@@ -588,6 +641,15 @@ fn line_at(layout: &Layout<Ink>, y: f32) -> usize {
 }
 
 impl Block {
+    fn line_height(&self, line: &parley::Line<Ink>) -> f32 {
+        let metrics = line.metrics();
+        self.fixed.unwrap_or(metrics.block_max_coord - metrics.block_min_coord)
+    }
+
+    fn height(&self) -> f32 {
+        self.fixed.map_or_else(|| self.layout.height(), |height| height * self.layout.len() as f32)
+    }
+
     /// PowerPoint puts all space between lines above the letters, not half above and half below.
     /// Google Slides puts it below.
     fn baseline_shift(&self, line: &parley::Line<Ink>) -> f32 {
@@ -605,7 +667,7 @@ impl Block {
         if self.is_google {
             return metrics.block_min_coord + size * GOOGLE_BASELINE - metrics.baseline;
         }
-        let height = metrics.block_max_coord - metrics.block_min_coord;
+        let height = self.line_height(line);
         let below = match self.line {
             Gap::Share(_) => descent,
             Gap::Points(_) => height * descent / (ascent + descent),
@@ -806,8 +868,11 @@ fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>) -> TextLayou
         let first = paragraph.pieces.iter().find(|p| !p.text.is_empty()).map(|p| &p.style);
         let first = first.unwrap_or(&paragraph.end);
         let space = |gap| {
-            let space = points(gap, first.size) * scale;
-            if words.is_google { (space / PIXEL).floor() * PIXEL } else { space }
+            if words.is_google {
+                google_space(gap, first.size * scale)
+            } else {
+                points(gap, first.size) * scale
+            }
         };
         // PowerPoint leaves out the space above the first paragraph.
         if index > 0 || words.is_google {
@@ -817,7 +882,7 @@ fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>) -> TextLayou
         let number = numbers.next(paragraph);
         let mut block = set_block(tools, paragraph, first, number, width, (scale, less), words.is_google);
         block.y = y as f32;
-        y += block.layout.height() as f64;
+        y += block.height() as f64;
         let indent = block.layout.lines().next().map_or(0.0, |l| l.metrics().indent);
         let own = block.layout.lines().enumerate().map(|(i, line)| {
             let m = line.metrics();
@@ -850,8 +915,7 @@ fn set_block(
 ) -> Block {
     let line = |style: &Style| match paragraph.line {
         Gap::Share(share) if is_google => {
-            let height = line_height(style.size * scale) * (share - less).max(0.1);
-            LineHeight::Absolute(((height / PIXEL).round() * PIXEL) as f32)
+            LineHeight::Absolute(google_line(style.size * scale, (share - less).max(0.1)) as f32)
         }
         Gap::Share(share) => LineHeight::MetricsRelative((share - less).max(0.1) as f32),
         Gap::Points(points) => LineHeight::Absolute((points * scale) as f32),
@@ -945,6 +1009,24 @@ fn set_block(
     layout.set_alignment(align, AlignmentOptions::default());
     layout.break_all_lines(room);
     let x = if paragraph.is_rtl { 0.0 } else { paragraph.left as f32 };
+    let share = match (align, paragraph.is_rtl) {
+        _ if is_google => 0.0,
+        (Alignment::Center, false) => 0.5,
+        (Alignment::Center, true) => -0.5,
+        (Alignment::Right, false) => 1.0,
+        _ => 0.0,
+    };
+    let fixed = match paragraph.line {
+        Gap::Points(points) => Some((points * scale) as f32),
+        Gap::Share(_) => None,
+    };
+    let shifts = layout.lines().enumerate().filter(|_| share != 0.0 || fixed.is_some());
+    let shifts: Vec<(f32, f32)> = shifts
+        .map(|(index, line)| {
+            let down = fixed.map_or(0.0, |height| height * index as f32 - line.metrics().block_min_coord);
+            (if share == 0.0 { 0.0 } else { end_spaces(&line, &text.text) * share }, down)
+        })
+        .collect();
     let bullet = bullet.map(|(bullet, sign, at)| {
         // Next to the first line, wherever that begins.
         let line = layout.lines().next().map_or(0.0, |l| l.metrics().offset - indent as f32);
@@ -954,7 +1036,17 @@ fn set_block(
         };
         (bullet, sign, x)
     });
-    Block { layout, text, x, y: 0.0, moved: Vec::new(), bullet, line: paragraph.line, is_google }
+    Block { layout, text, x, y: 0.0, moved: Vec::new(), shifts, fixed, bullet, line: paragraph.line, is_google }
+}
+
+/// The room that spaces at the end of a line take. PowerPoint leaves them out when it puts text in
+/// the middle or at the right.
+fn end_spaces(line: &parley::Line<Ink>, text: &str) -> f32 {
+    let range = line.text_range();
+    let end = range.start + text[range].trim_end_matches([' ', '\n']).len();
+    let clusters = line.runs().flat_map(|run| run.clusters().collect::<Vec<_>>());
+    let spaces = clusters.filter(|cluster| cluster.text_range().start >= end);
+    (spaces.map(|cluster| cluster.advance()).sum::<f32>() - line.metrics().hanging_advance).max(0.0)
 }
 
 /// Google Slides breaks long addresses only where the line is full, not at their signs.
@@ -1208,5 +1300,61 @@ mod tests {
         let (large, small) = (height(&[("A", 100.0)]), height(&[("b", 10.0)]));
         let both = height(&[("A", 100.0), ("\nb", 10.0)]);
         assert!((both - large - small).abs() < 1.0, "{both} is not {large} and {small}");
+    }
+
+    #[test]
+    fn fixed_lines_have_the_same_height_for_all_letters() {
+        let look = crate::blank::new(&crate::blank::DESIGNS[0]);
+        let scene = look.scene(0);
+        let mut words = scene.shapes.iter().find_map(|s| s.words.clone()).unwrap();
+        (words.insets, words.anchor) = ([0.0; 4], crate::words::Anchor::Top);
+        let paragraph = &mut words.paragraphs[0];
+        paragraph.line = Gap::Points(30.0);
+        let style = |size: f64| Style { size, ..paragraph.end.clone() };
+        let piece = |text: &str, size: f64| Piece { text: text.to_owned(), style: style(size) };
+        paragraph.pieces = vec![piece("large ", 24.0), piece("small\n", 9.0), piece("large", 24.0)];
+        let layout = TextLayout::new(&words, 800.0, 400.0);
+        let lines: Vec<(f64, f64)> = layout.baselines(0).collect();
+        assert_eq!((lines.len(), layout.height), (2, 60.0));
+        assert!((lines[1].0 - lines[0].0 - 30.0).abs() < 0.01 && lines[0].1 == 30.0, "{lines:?}");
+    }
+
+    #[test]
+    fn spaces_at_the_end_do_not_move_a_line() {
+        let look = crate::blank::new(&crate::blank::DESIGNS[0]);
+        let scene = look.scene(0);
+        let mut words = scene.shapes.iter().find_map(|s| s.words.clone()).unwrap();
+        let mut start = |align: Align, text: &str| {
+            let paragraph = &mut words.paragraphs[0];
+            paragraph.align = align;
+            paragraph.pieces = vec![Piece { text: text.to_owned(), style: paragraph.end.clone() }];
+            TextLayout::new(&words, 800.0, 400.0).cursor(Spot::new(0, 0)).unwrap()[0].0
+        };
+        for align in [Align::Left, Align::Center, Align::Right] {
+            let (plain, spaces) = (start(align, "HAPPY\nyou"), start(align, "HAPPY  \nyou"));
+            assert!((plain - spaces).abs() < 0.01, "{align:?}: {spaces} is not {plain}");
+        }
+        assert!(start(Align::Left, "HAPPY") < start(Align::Center, "HAPPY") - 50.0);
+    }
+
+    #[test]
+    fn names_of_fonts_tell_their_weight() {
+        assert!(has_font("Selawik Semibold") && has_font("Source Sans Pro Black"));
+        let look = crate::blank::new(&crate::blank::DESIGNS[0]);
+        let scene = look.scene(0);
+        let style = scene.shapes.iter().find_map(|s| s.words.as_ref()).unwrap().paragraphs[0].end.clone();
+        let width = |font: &str, bold: bool| {
+            let style = Style { latin: Some(font.to_owned()), bold, size: 40.0, ..style.clone() };
+            Label::new("Hamburg", &style).width()
+        };
+        for (plain, heavy) in [
+            ("Selawik", "Selawik Semibold"),
+            ("Source Sans Pro", "Source Sans Pro Black"),
+            // Another font is shown for one that is missing, but one that is as heavy.
+            ("Quite Unknown", "Quite Unknown Black"),
+        ] {
+            assert!(width(heavy, false) > width(plain, false) + 1.0, "{heavy} is not heavy");
+        }
+        assert_eq!(width("Source Sans Pro Black", true), width("Source Sans Pro Black", false));
     }
 }

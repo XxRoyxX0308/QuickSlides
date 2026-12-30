@@ -143,13 +143,17 @@ impl Palette {
         Palette { placeholder: color, ..self.clone() }
     }
 
+    /// Which color of the theme stands for text or something else.
+    pub fn role<'a>(&'a self, name: &'a str) -> &'a str {
+        self.roles.get(name).map_or(name, String::as_str)
+    }
+
     /// A theme color, such as `accent1` or `tx1`.
     pub fn named(&self, name: &str) -> Option<Color> {
         if name == "phClr" {
             return self.placeholder;
         }
-        let name = self.roles.get(name).map_or(name, String::as_str);
-        self.colors.get(name).copied()
+        self.colors.get(self.role(name)).copied()
     }
 
     /// The first color inside an element such as `a:solidFill`.

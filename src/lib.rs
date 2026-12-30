@@ -10,6 +10,7 @@
 //!   `table`, `chart` (with `numbers`) and `images` (with `metafile`)
 //! - `render`, `text`: drawing a scene on a `canvas`, which is a picture (`raster`) or a `pdf`
 //! - `embedded`: fonts that come inside a presentation
+//! - `google`: what files need to look the same in Google Slides
 //! - `blank`: new presentations
 //! - `open`: files of all kinds. `ppt` (with `ppt_shapes`) and `odp` (with `odp_shapes`,
 //!   `odp_paths` and `svm`) read those of other programs, and `convert` makes new ones of them
@@ -33,6 +34,7 @@ pub mod document;
 pub mod edit;
 pub mod embedded;
 pub mod export;
+pub mod google;
 pub mod handles;
 pub mod icon;
 pub mod images;

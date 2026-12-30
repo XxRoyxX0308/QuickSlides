@@ -522,6 +522,7 @@ pub fn letters(source: &Source, chain: &[&Element], auto_ink: Ink) -> Letters {
                 other => share(other).filter(|v| *v != 0.0),
             }
         }),
+        spacing: get("fo:letter-spacing").and_then(|s| if s == "normal" { Some(0.0) } else { length(s) }),
         highlight,
     }
 }

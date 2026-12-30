@@ -14,7 +14,7 @@ use crate::words::{Anchor, Fit, Words};
 use crate::xml::{Element, Node, build};
 
 /// What `p:spPr` contains, in this order.
-const SHAPE_ORDER: [&str; 14] = [
+pub const SHAPE_ORDER: [&str; 14] = [
     "a:xfrm", "a:custGeom", "a:prstGeom", "a:noFill", "a:solidFill", "a:gradFill", "a:blipFill",
     "a:pattFill", "a:grpFill", "a:ln", "a:effectLst", "a:effectDag", "a:scene3d", "a:sp3d",
 ];
@@ -99,12 +99,31 @@ fn parent_of(tree: &mut Element, id: u32) -> Option<(&mut Element, usize)> {
     tree.elements_mut().filter(|e| e.local() == "grpSp").find_map(|group| parent_of(group, id))
 }
 
+/// A shape on a slide, if the file has only one version of it.
+pub fn shape_mut(slide: &mut Element, id: u32) -> Option<&mut Element> {
+    let (parent, index) = parent_of(slide.at_mut(&["p:cSld", "p:spTree"])?, id)?;
+    match &mut parent.children[index] {
+        Node::Element(shape) if is_shape(shape) => Some(shape),
+        _ => None,
+    }
+}
+
+/// The text body of a shape, or of a cell in it.
+pub fn text_body_mut(shape: &mut Element, cell: Option<(usize, usize)>) -> Option<&mut Element> {
+    let Some((row, column)) = cell else {
+        return shape.elements_mut().find(|e| e.local() == "txBody");
+    };
+    let table = shape.at_mut(&["a:graphic", "a:graphicData", "a:tbl"])?;
+    let row = table.elements_mut().filter(|e| e.name == "a:tr").nth(row)?;
+    row.elements_mut().filter(|e| e.name == "a:tc").nth(column)?.child_mut("a:txBody")
+}
+
 fn emu(points: f64) -> i64 {
     (points * EMU).round() as i64
 }
 
 /// Writes a frame into `a:xfrm` or `p:xfrm`, and leaves what else is in there.
-fn write_frame(xfrm: &mut Element, frame: &Frame) {
+pub fn write_frame(xfrm: &mut Element, frame: &Frame) {
     let mut flag = |name: &str, on: bool| if on { xfrm.set(name, 1) } else { xfrm.unset(name) };
     flag("flipH", frame.flip_h);
     flag("flipV", frame.flip_v);

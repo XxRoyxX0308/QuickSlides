@@ -12,7 +12,7 @@ fn main() {
         let name = Path::new(&file).with_extension("pptx");
         let path = folder.join(name.file_name().expect("the name of a file"));
         let written = match open::read(Path::new(&file)) {
-            Ok(opened) => opened.deck.package.write(),
+            Ok(opened) => opened.deck.write(),
             Err(problem) => Err(format!("{problem:?}")),
         };
         let saved = written.and_then(|bytes| export::save(&path, &bytes).map_err(|e| e.to_string()));

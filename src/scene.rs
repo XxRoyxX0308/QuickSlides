@@ -21,6 +21,10 @@ pub struct Scene {
     pub shapes: Vec<Shape>,
     /// The colors of the design: background and text, a second pair, and six more.
     pub colors: Vec<Color>,
+    /// All colors by their names in the file.
+    pub palette: Palette,
+    /// The file comes from Google Slides.
+    pub is_google: bool,
 }
 
 impl Scene {
@@ -331,6 +335,8 @@ pub fn read(package: &Package, main: &str, slide: &str, number: usize, size: (f6
     scene.colors = DESIGN.iter().filter_map(|name| layers[0].look.palette.named(name)).collect();
     let table_styles = package.related(main, "tableStyles").and_then(|part| package.xml(&part));
     let is_google = layers.last().is_some_and(|master| is_from_google(package, master.root));
+    scene.palette = layers[0].look.palette.clone();
+    scene.is_google = is_google;
     let reader = Reader {
         package,
         layers,

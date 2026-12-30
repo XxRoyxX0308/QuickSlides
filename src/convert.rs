@@ -72,6 +72,8 @@ pub struct Letters {
     pub asian: Option<String>,
     /// Raised or lowered, as a share of the size.
     pub shift: Option<f64>,
+    /// More space between letters, or less, in points.
+    pub spacing: Option<f64>,
     pub highlight: Option<Color>,
 }
 
@@ -999,6 +1001,9 @@ fn write_letters(name: &str, letters: &Letters) -> Element {
     }
     if let Some(shift) = letters.shift {
         e.set("baseline", (shift.clamp(-1.0, 1.0) * 100_000.0).round() as i64);
+    }
+    if let Some(spacing) = letters.spacing {
+        e.set("spc", (spacing.clamp(-4000.0, 4000.0) * 100.0).round() as i64);
     }
     if let Some(ink) = letters.ink {
         e.push(Element::new("a:solidFill").add(color(ink)));

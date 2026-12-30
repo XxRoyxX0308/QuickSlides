@@ -7,12 +7,12 @@ use crate::words::{Align, Caps, Style, piece_text};
 use crate::xml::{Element, Node};
 
 /// What the format allows inside `a:rPr` and `a:pPr`, in this order.
-const RUN_ORDER: [&str; 20] = [
+pub const RUN_ORDER: [&str; 20] = [
     "a:ln", "a:noFill", "a:solidFill", "a:gradFill", "a:blipFill", "a:pattFill", "a:grpFill",
     "a:effectLst", "a:effectDag", "a:highlight", "a:uLnTx", "a:uLn", "a:uFillTx", "a:uFill",
     "a:latin", "a:ea", "a:cs", "a:sym", "a:hlinkClick", "a:hlinkMouseOver",
 ];
-const PARAGRAPH_ORDER: [&str; 16] = [
+pub const PARAGRAPH_ORDER: [&str; 16] = [
     "a:lnSpc", "a:spcBef", "a:spcAft", "a:buClrTx", "a:buClr", "a:buSzTx", "a:buSzPct",
     "a:buSzPts", "a:buFontTx", "a:buFont", "a:buNone", "a:buAutoNum", "a:buChar", "a:buBlip",
     "a:tabLst", "a:defRPr",

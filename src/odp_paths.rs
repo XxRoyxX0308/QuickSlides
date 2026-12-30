@@ -623,7 +623,9 @@ pub fn frame(e: &Element) -> Frame {
         let (x, y) = frame.center();
         let (x, y) = (x * cos - y * sin + way.0, x * sin + y * cos + way.1);
         (frame.x, frame.y) = (x - w / 2.0, y - h / 2.0);
-        frame.turn = if turn.abs() < 0.01 { 0.0 } else { turn.rem_euclid(360.0) };
+        // PowerPoint writes angles with few digits, and a quarter would not be a whole one.
+        let whole = turn.round();
+        frame.turn = if (turn - whole).abs() < 0.01 { whole } else { turn }.rem_euclid(360.0);
     }
     frame
 }
@@ -680,5 +682,7 @@ mod tests {
         assert!((turned.turn - 270.0).abs() < 1e-6);
         let (x, y) = turned.center();
         assert!((x - 35.0).abs() < 1e-6 && (y - 40.0).abs() < 1e-6, "{x} {y}");
+        assert_eq!(shape("rotate(-1.5708) translate(1in 1in)").turn, 90.0);
+        assert!((shape("rotate(-0.5)").turn - 0.5_f64.to_degrees()).abs() < 1e-9);
     }
 }

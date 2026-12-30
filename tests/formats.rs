@@ -57,6 +57,7 @@ const STYLES: &str = r##"<office:styles>
     <office:master-styles><style:master-page style:name="Main" style:page-layout-name="PM1">
         <draw:frame presentation:style-name="Main-title" presentation:class="title" svg:x="1in" svg:y="0.5in" svg:width="8in" svg:height="1in"><draw:text-box/></draw:frame>
         <draw:frame presentation:style-name="Main-outline1" presentation:class="outline" svg:x="1in" svg:y="2in" svg:width="8in" svg:height="3in"><draw:text-box/></draw:frame>
+        <draw:frame presentation:class="graphic" svg:x="1in" svg:y="5in" svg:width="8in" svg:height="1in"><draw:text-box><text:p>Click to add a picture</text:p></draw:text-box></draw:frame>
         <draw:rect svg:x="0in" svg:y="7in" svg:width="10in" svg:height="0.5in" draw:style-name="none"><text:p/></draw:rect>
     </style:master-page></office:master-styles>"##;
 
@@ -67,7 +68,7 @@ const CONTENT: &str = r##"<office:automatic-styles>
     <style:style style:name="wide" style:family="table-column"><style:table-column-properties style:column-width="1.5in"/></style:style>
     <style:style style:name="high" style:family="table-row"><style:table-row-properties style:row-height="0.5in"/></style:style>
     <style:style style:name="cell" style:family="table-cell"><style:graphic-properties draw:fill="solid" draw:fill-color="#ffffff"/></style:style>
-    <style:style style:name="T1" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style>
+    <style:style style:name="T1" style:family="text"><style:text-properties fo:font-weight="bold" fo:letter-spacing="-0.05in"/></style:style>
     <text:list-style style:name="L1">
         <text:list-level-style-bullet text:level="1" text:bullet-char="●"><style:list-level-properties text:min-label-width="0.25in"/>
             <style:text-properties fo:font-family="StarSymbol" fo:font-size="45%"/></text:list-level-style-bullet>
@@ -136,6 +137,10 @@ fn open_document_files_become_new_ones() {
     assert_eq!((first[0].style.size, first[0].style.bold), (40.0, false));
     assert_eq!(first[0].style.color, Color::rgb(0xFF, 0xCC, 0));
     assert!(first[1].style.bold);
+    assert_eq!((first[0].style.spacing, first[1].style.spacing), (0.0, -3.6));
+    // What a master says about pictures to add is not for the slides.
+    let texts = scene.shapes.iter().filter_map(|shape| shape.words.as_ref());
+    assert!(!texts.into_iter().any(|words| words.text().contains("Click")));
 
     // The background is dark, so the letters are white. The second level is half as large.
     let (_, words) = with_text(&scene.shapes, "First\nBelow");

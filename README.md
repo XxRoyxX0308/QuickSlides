@@ -24,8 +24,14 @@ other kinds are never touched: their slides go into a new file.
 
 Files from Google Slides (File, Download, `.pptx`) look like they do there: lines
 have the same height and break in the same places, and fonts that come inside the
-file are used without installing them. They keep everything that Google Slides needs
-when you upload them again.
+file are used without installing them. Google Slides loses some of its own spacing when
+it reads such a file again, so QuickSlides saves it in a way that stays the same there.
+
+PowerPoint gets some fonts from the internet. Two that many of its templates have,
+Selawik and Source Sans Pro, come with QuickSlides, so these slides look right on
+computers that do not have the fonts. Google Slides does not know them. A new file that
+QuickSlides makes tells it which similar font to use, and PowerPoint still shows the
+right one.
 
 ## What it can do
 
@@ -135,6 +141,7 @@ the slides are drawn from there. This is why nothing gets lost.
 | `images.rs`, `metafile.rs` | Pictures, and old Windows drawings |
 | `render.rs`, `text.rs` | Drawing a scene and its text |
 | `embedded.rs` | Fonts that come inside a presentation |
+| `google.rs` | What files need to look the same in Google Slides |
 | `canvas.rs`, `raster.rs`, `pdf.rs` | What to draw on: a picture or a PDF |
 | `blank.rs` | New presentations |
 | `open.rs` | Opening files of all kinds |
@@ -162,3 +169,7 @@ compiler lists anything that is missing.
 `assets/shapes.xml` describes the shapes that PowerPoint knows. It is a part of the
 standard ECMA-376, in the version that comes with
 [Apache POI](https://poi.apache.org), which is under the Apache 2.0 license.
+
+`assets/fonts` has [Selawik](https://github.com/microsoft/Selawik) by Microsoft and
+[Source Sans](https://github.com/adobe-fonts/source-sans) by Adobe, as they made them.
+Both are under the SIL Open Font License 1.1, which is in the same folder.

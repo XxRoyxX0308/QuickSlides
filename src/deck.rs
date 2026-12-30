@@ -51,8 +51,16 @@ impl Deck {
         crate::embedded::load(&package, &main);
         let mut deck = Deck { package, main, size, slides: Vec::new() };
         deck.find_slides();
+        crate::google::take_back(&mut deck);
         deck.make_ids_unique();
         Ok(deck)
+    }
+
+    /// The presentation as a file.
+    pub fn write(&self) -> Result<Vec<u8>, String> {
+        let mut deck = self.clone();
+        crate::google::prepare(&mut deck);
+        deck.package.write()
     }
 
     fn find_slides(&mut self) {
