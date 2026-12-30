@@ -13,7 +13,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use quickslides::app::QuickSlides;
 use quickslides::colors::Color;
 use quickslides::document::Document;
-use quickslides::edit::LineChange;
+use quickslides::edit::{LineChange, Target};
 use quickslides::export::Format;
 use quickslides::lang::Lang;
 use quickslides::scene::{Body, Frame};
@@ -643,6 +643,85 @@ fn the_language_can_be_changed() {
     w.shot("chinese_editor");
     // The choice is remembered.
     assert_eq!(Store::new(w.dir.clone()).load().lang, Lang::TraditionalChinese);
+}
+
+#[test]
+fn a_click_on_its_frame_selects_a_text_box() {
+    let mut w = Window::with_new("frame");
+    w.press("New slide");
+    w.press("Text");
+    let (text, place) = (w.selected().id, w.place());
+    // Between the handles, where only the frame is.
+    let sides = [(place.x + place.w * 0.25, place.y), (place.x + place.w * 0.7, place.y + place.h)];
+    let is_typing = |w: &mut Window| w.document().typing().is_some();
+    for side in sides {
+        // From typing in it, and again, as this must not begin to type.
+        w.document().start_typing(Target { shape: text, cell: None }, None);
+        assert!(is_typing(&mut w));
+        for _ in 0..2 {
+            w.click_at(side);
+            assert!(!is_typing(&mut w));
+            assert_eq!(w.document().selected(), [text]);
+        }
+        w.shot("frame_selected");
+        // The frame of dashes is there before anything is selected, too. It is thin, so that a
+        // click close to it is enough.
+        let above = if side.1 > place.y { 4.0 } else { -4.0 };
+        for off in [0.0, above] {
+            w.document().select(None);
+            w.click_at((side.0, side.1 + off));
+            assert!(!is_typing(&mut w));
+            assert_eq!(w.document().selected(), [text], "{side:?} {off}");
+        }
+    }
+    // Inside of it, typing goes on as before.
+    w.click_at(place.center());
+    assert!(is_typing(&mut w));
+    w.write("Hello");
+    assert_eq!(w.text(), "Hello");
+    w.click_at(sides[0]);
+    assert!(!is_typing(&mut w));
+    w.key(Modifiers::NONE, Key::Delete);
+    assert!(w.document().scene().shape(text).is_none());
+}
+
+#[test]
+fn videos_can_be_reached_behind_text() {
+    let mut w = Window::with_new("video_behind");
+    w.press("New slide");
+    let place = frame(300.0, 200.0, 320.0, 180.0);
+    w.document().edit(|deck, slide| add_video(deck, slide, "https://youtu.be/test_behind", place));
+    let video = w.document().scene().media()[0].0.id;
+    // A text box over all of the video, with a word at its left side.
+    w.press("Text");
+    let text = w.selected().id;
+    w.write("Word");
+    let wide = frame(100.0, 210.0, 700.0, 160.0);
+    w.document().edit(|deck, slide| deck.set_frame(slide, text, wide));
+    let click = |w: &mut Window, at: (f64, f64)| {
+        w.document().select(None);
+        w.click_at(at);
+        w.selected().id
+    };
+    assert_eq!(click(&mut w, place.center()), video);
+    assert_eq!(click(&mut w, (120.0, 225.0)), text);
+    // Where there is no video, the whole box is for the text.
+    assert_eq!(click(&mut w, (700.0, 300.0)), text);
+    // What is selected stays so, to be moved by any part of it.
+    w.drag(place.center(), (place.center().0 + 100.0, place.center().1));
+    assert_eq!(w.selected().id, text);
+    assert!((w.place().x - 200.0).abs() < 8.0, "{:?}", w.place());
+    // Something that can be seen does hide the video, and so does a new text box.
+    w.document().add_shape("rect");
+    let above = w.selected().id;
+    w.document().edit(|deck, slide| deck.set_frame(slide, above, place));
+    assert_eq!(click(&mut w, place.center()), above);
+    w.document().select(Some(above));
+    w.document().delete();
+    w.press("Text");
+    let new = w.selected().id;
+    w.document().edit(|deck, slide| deck.set_frame(slide, new, place));
+    assert_eq!(click(&mut w, place.center()), new);
 }
 
 #[test]

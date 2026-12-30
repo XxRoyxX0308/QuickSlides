@@ -1048,6 +1048,10 @@ impl QuickSlides {
         let is_active = matches!(self.dialog, Dialog::None);
         let area = ui.max_rect();
         let Some(document) = &mut self.document else { return };
+        // The keyboard is not always with the video, such as after a look at another program.
+        if self.player.is_playing() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.player.stop();
+        }
         let actions = self.stage.show(ui, document, &mut self.pictures, t, is_active);
         // A click next to a video ends it, so that it never covers a menu.
         if !is_active || ui.input(|i| i.pointer.any_pressed()) {

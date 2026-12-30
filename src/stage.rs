@@ -60,6 +60,8 @@ pub enum Action {
 enum Hit {
     Nothing,
     Shape(u32),
+    /// The frame around what is selected, or around an empty place.
+    Frame(u32),
     /// The text that is being edited.
     Text,
     Handle((i8, i8)),
@@ -368,7 +370,7 @@ impl Stage {
                     self.typing_since = now;
                 }
                 if response.double_clicked()
-                    && let (Hit::Shape(top), scene) = (hit, document.scene())
+                    && let (Hit::Shape(top) | Hit::Frame(top), scene) = (hit, document.scene())
                     && let Some((id, _)) = scene.media_at(point.0, point.1)
                     && scene.path(id).iter().any(|shape| shape.id == top)
                 {
@@ -381,7 +383,9 @@ impl Stage {
         {
             // The menu is about what was clicked.
             match hit(document, view, at) {
-                Hit::Shape(id) if !document.selected().contains(&id) => document.select(Some(id)),
+                Hit::Shape(id) | Hit::Frame(id) if !document.selected().contains(&id) => {
+                    document.select(Some(id));
+                }
                 Hit::Nothing => document.select(None),
                 _ => {}
             }
@@ -407,7 +411,7 @@ impl Stage {
         let moved = ui.input(|i| i.time - f64::from(i.pointer.time_since_last_movement()));
         let is_free = self.drag.is_none() && moved > self.last_key;
         self.link = response.hover_pos().filter(|_| is_free).and_then(|at| {
-            if !matches!(hit(document, view, at), Hit::Text | Hit::Shape(_) | Hit::Nothing) {
+            if !matches!(hit(document, view, at), Hit::Text | Hit::Shape(_) | Hit::Frame(_) | Hit::Nothing) {
                 return None;
             }
             let scene = document.scene();
@@ -477,7 +481,7 @@ impl Stage {
                 document.click_text(from, modifiers.shift);
                 Some(Drag::Text)
             }
-            Hit::Shape(id) => {
+            Hit::Shape(id) | Hit::Frame(id) => {
                 if !document.selected().contains(&id) {
                     if modifiers.shift { document.toggle(id) } else { document.select(Some(id)) }
                 }
@@ -816,8 +820,20 @@ fn knob_places(shape: &Shape, frame: &Frame, view: View) -> Vec<Pos2> {
     shape.geometry.knobs.iter().map(|k| view.to_screen(map(at, (k.x, k.y)))).collect()
 }
 
+/// Whether a point is inside of a frame, after this has grown on all sides.
+fn is_in(frame: &Frame, edge: f64, point: Point) -> bool {
+    let (w, h) = (frame.w + 2.0 * edge, frame.h + 2.0 * edge);
+    Frame { x: frame.x - edge, y: frame.y - edge, w, h, ..*frame }.contains(point.0, point.1)
+}
+
+/// Empty places on the slide always show a frame.
+fn is_empty_place(shape: &Shape) -> bool {
+    shape.is_empty_placeholder() || shape.is_empty_text_box()
+}
+
 fn hit(document: &Document, view: View, at: Pos2) -> Hit {
     let point = view.to_slide(at);
+    let edge = view.reach() * 0.5;
     if let Some((shape, frame)) = single_place(document) {
         let is_near = |place: Pos2| place.distance(at) <= REACH + 2.0;
         if let Some(knob) = knob_places(shape, &frame, view).into_iter().position(is_near) {
@@ -852,26 +868,23 @@ fn hit(document: &Document, view: View, at: Pos2) -> Hit {
                 }
             }
         }
-        let is_in = |edge: f64| {
-            let (w, h) = (frame.w + 2.0 * edge, frame.h + 2.0 * edge);
-            Frame { x: frame.x - edge, y: frame.y - edge, w, h, ..frame }.contains(point.0, point.1)
-        };
-        let edge = view.reach() * 0.5;
         // The frame moves the thing, also where something else lies on top of it.
-        if !shape.is_line() && is_in(edge) && !is_in(-edge) {
-            return Hit::Shape(shape.id);
+        if !shape.is_line() && is_in(&frame, edge, point) && !is_in(&frame, -edge, point) {
+            return Hit::Frame(shape.id);
         }
         if let Some(typing) = document.typing() {
             let is_text = match typing.target.cell {
                 Some(cell) => cell_at(shape, &frame, point) == Some(cell),
-                None => is_in(-edge),
+                None => is_in(&frame, -edge, point),
             };
             if is_text {
                 return Hit::Text;
             }
         }
     }
-    shape_at(document, point, view.reach()).map_or(Hit::Nothing, Hit::Shape)
+    let Some(id) = shape_at(document, point, view.reach()) else { return Hit::Nothing };
+    let place = document.scene().shapes.iter().find(|shape| shape.id == id && is_empty_place(shape));
+    if place.is_some_and(|shape| !is_in(&shape.frame, -edge, point)) { Hit::Frame(id) } else { Hit::Shape(id) }
 }
 
 /// The text at a point, also in things that belong to a group.
@@ -898,15 +911,35 @@ fn shape_at(document: &Document, point: Point, reach: f64) -> Option<u32> {
             return Some(child.id);
         }
     }
-    find(&scene.shapes, Transform::identity(), point, reach).map(|shape| shape.id)
+    let top = find(&scene.shapes, Transform::identity(), point, reach)?;
+    let is_shown = document.selected().contains(&top.id) || is_empty_place(top);
+    let video = if is_shown { None } else { video_at(document, point, reach) };
+    Some(video.unwrap_or(top.id))
+}
+
+/// The video that can be seen at a point. Text boxes can be much wider than their text, and where
+/// they have no letters, a click is for the video behind them.
+fn video_at(document: &Document, point: Point, reach: f64) -> Option<u32> {
+    let scene = document.scene();
+    let (id, _) = scene.media_at(point.0, point.1)?;
+    let outer = scene.path(id).first()?.id;
+    let is_clear = |shape: &Shape| {
+        let is_only_text = matches!(shape.body, Body::Shape) && shape.fill == Fill::None && shape.line.is_none();
+        !is_at(shape, Transform::identity(), point, reach, true)
+            || is_only_text && !is_empty_place(shape) && !document.has_letters_at(shape.id, point, reach)
+    };
+    let mut above = scene.shapes.iter().rev().take_while(|shape| shape.id != outer);
+    above.all(|shape| shape.is_fixed || is_clear(shape)).then_some(outer)
 }
 
 fn find(shapes: &[Shape], at: Transform, point: Point, reach: f64) -> Option<&Shape> {
     let usable = || shapes.iter().rev().filter(|s| !s.is_fixed && s.id != 0);
+    // Things in a group show no frame when they are empty.
+    let is_on_frame = |shape: &Shape| at.is_identity() && is_empty_place(shape) && is_in(&shape.frame, reach, point);
     // First what can be seen, and then shapes without a fill, so that these do not hide what is
     // behind. Places for text always count as something that can be seen.
     usable()
-        .find(|shape| is_at(shape, at, point, reach, true))
+        .find(|shape| is_at(shape, at, point, reach, true) || is_on_frame(shape))
         .or_else(|| usable().find(|shape| is_at(shape, at, point, reach, false)))
 }
 
@@ -972,7 +1005,7 @@ fn paint_turn_pointer(painter: &egui::Painter, at: Pos2, turn: f32) {
 fn cursor(document: &Document, hit: Hit) -> CursorIcon {
     match hit {
         Hit::Nothing => CursorIcon::Default,
-        Hit::Shape(_) => CursorIcon::Move,
+        Hit::Shape(_) | Hit::Frame(_) => CursorIcon::Move,
         Hit::Text => CursorIcon::Text,
         // This one is painted.
         Hit::Turn => CursorIcon::None,
@@ -995,12 +1028,16 @@ fn cursor(document: &Document, hit: Hit) -> CursorIcon {
 
 fn click(document: &mut Document, hit: Hit, point: Point, modifiers: Modifiers, actions: &mut Vec<Action>) {
     let id = match hit {
-        Hit::Shape(id) => id,
+        Hit::Shape(id) | Hit::Frame(id) => id,
         Hit::Nothing if !modifiers.shift => return document.select(None),
         _ => return,
     };
     if modifiers.shift || modifiers.command {
         return document.toggle(id);
+    }
+    // The frame stands for the whole thing, so a click there never leads into its text.
+    if matches!(hit, Hit::Frame(_)) {
+        return document.select(Some(id));
     }
     let Some(shape) = document.scene().shape(id) else { return };
     let was_selected = document.selected() == [id];
@@ -1052,7 +1089,7 @@ fn start_pull(document: &Document, hit: Hit) -> Option<Drag> {
             let left = frame.x + TableGrid::new(table, frame.w).columns[column] as f64;
             Drag::Column { id, column, left }
         }
-        Hit::Nothing | Hit::Shape(_) | Hit::Text => return None,
+        Hit::Nothing | Hit::Shape(_) | Hit::Frame(_) | Hit::Text => return None,
     })
 }
 

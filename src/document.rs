@@ -607,6 +607,21 @@ impl Document {
         }
     }
 
+    /// Whether a shape has letters at a point of the slide, or close to it.
+    pub fn has_letters_at(&self, shape: u32, (x, y): (f64, f64), reach: f64) -> bool {
+        let target = Target { shape, cell: None };
+        let Some((words, laid)) = self.words(target).zip(self.laid(target)) else { return false };
+        let Some(back) = laid.at.invert() else { return false };
+        let mut point = tiny_skia::Point::from_xy(x as f32, y as f32);
+        back.map_point(&mut point);
+        let is_near = |values: [f32; 4], value: f32| {
+            let (low, high) = values.iter().fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+            (low - reach as f32..=high + reach as f32).contains(&value)
+        };
+        let lines = laid.layout.selection(Spot::new(0, 0), end_of(words));
+        lines.iter().any(|line| is_near(line.map(|c| c.0), point.x) && is_near(line.map(|c| c.1), point.y))
+    }
+
     fn spot_at(&self, target: Target, (x, y): (f64, f64)) -> Option<Spot> {
         let laid = self.laid(target)?;
         let mut point = tiny_skia::Point::from_xy(x as f32, y as f32);
