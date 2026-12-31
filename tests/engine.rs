@@ -593,6 +593,31 @@ fn saving_changes_nothing_else() {
     assert_eq!(changed, [before.part(1)]);
 }
 
+#[test]
+fn formulas_stay_as_powerpoint_writes_them() {
+    let mut deck = new_deck();
+    let text = |more: &str| format!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="50" name="Text"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Same text</a:t></a:r>{more}</a:p></p:txBody></p:sp>"#
+    );
+    // The name is explained further out in some files, and next to the version in others.
+    let name = r#"xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main""#;
+    for (outer, inner) in [(name, ""), ("", name)] {
+        let formula = text(r#"<a14:m><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"/></a14:m>"#);
+        let versions = format!(
+            r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" {outer}><mc:Choice {inner} Requires="a14">{formula}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+            text("")
+        );
+        let tree = deck.root_mut(0).at_mut(&["p:cSld", "p:spTree"]).unwrap();
+        tree.children.extend(quickslides::xml::build(&format!("<p:spTree>{versions}</p:spTree>")).children);
+        let again = reopen(&reopen(&deck));
+        assert_eq!(again.root(0).to_bytes(), reopen(&deck).root(0).to_bytes());
+        let tree = again.root(0).at(&["p:cSld", "p:spTree"]).unwrap();
+        let kept = tree.elements().rfind(|e| e.name == "mc:AlternateContent").unwrap();
+        assert_eq!(kept.to_bytes(), quickslides::xml::build(&versions).to_bytes());
+        deck = new_deck();
+    }
+}
+
 /// Takes note of the areas that are filled with a color.
 struct Fills(Color, Vec<tiny_skia::Rect>);
 

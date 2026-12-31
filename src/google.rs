@@ -69,7 +69,9 @@ pub fn take_back(deck: &mut Deck) {
     }
     fn first_version(e: &Element) -> Option<&Element> {
         let first = e.child("mc:Choice").filter(|c| c.attr("Requires") == Some("a14"))?;
-        first.elements().next().filter(|_| e.name == "mc:AlternateContent")
+        // PowerPoint itself writes two versions of things with formulas, and these stay.
+        let is_own = first.attr("xmlns:a14").is_some() && first.find("m").is_none();
+        first.elements().next().filter(|_| is_own && e.name == "mc:AlternateContent")
     }
     fn has_any(tree: &Element) -> bool {
         tree.elements().any(|e| is_second(e) || e.local() == "grpSp" && has_any(e))
