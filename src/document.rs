@@ -778,7 +778,7 @@ impl Document {
             if step == Step::Left && from.at == 0 && self.leave_list(&typing) {
                 return;
             }
-            let other = laid.layout.step(from, step);
+            let other = laid.layout.reach_of_key(from, step);
             (from, to) = (from.min(other), to.max(other));
         }
         self.retype(|body, _| typing::remove(body, from, to));

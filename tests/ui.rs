@@ -919,3 +919,30 @@ fn links_open_while_presenting() {
     let pieces = w.selected().words.unwrap().paragraphs[0].pieces.clone();
     assert!(pieces.iter().all(|p| p.style.link.is_none() && !p.style.underline));
 }
+
+#[test]
+fn deleting_at_the_start_of_a_wrapped_line_takes_one_letter() {
+    let mut w = Window::with_new("wrapped");
+    w.press("New slide");
+    w.click_at((480.0, 300.0));
+    let long: Vec<char> = "\u{4E2D}\u{6587}\u{6BB5}\u{843D}".repeat(15).chars().collect();
+    let text = |without: Option<usize>| {
+        let letters = long.iter().enumerate().filter(|(index, _)| Some(*index) != without);
+        format!("one\n{}", letters.map(|(_, letter)| letter).collect::<String>())
+    };
+    w.write("one");
+    w.key(Modifiers::NONE, Key::Enter);
+    w.write(&long.iter().collect::<String>());
+    // From the end to the start, so also at the start of every line.
+    for index in (0..long.len()).rev() {
+        w.key(Modifiers::NONE, Key::Backspace);
+        assert_eq!(w.text(), text(Some(index)));
+        w.write(&long[index].to_string());
+        assert_eq!(w.text(), text(None));
+        w.key(Modifiers::NONE, Key::ArrowLeft);
+        w.key(Modifiers::NONE, Key::Delete);
+        assert_eq!(w.text(), text(Some(index)));
+        w.write(&long[index].to_string());
+        w.key(Modifiers::NONE, Key::ArrowLeft);
+    }
+}

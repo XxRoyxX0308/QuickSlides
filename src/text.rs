@@ -4,7 +4,7 @@ use crate::canvas::{Area, Canvas, Glyph, Letters, Paint};
 use crate::colors::Color;
 use crate::words::{Align, Bullet, Caps, Direction, Fit, Gap, Maker, Paragraph, Style, Words};
 use parley::fontique::{Blob, Collection, FontInfoOverride, FontWeight, FontWidth};
-use parley::layout::{Alignment, AlignmentOptions, IndentOptions, PositionedLayoutItem};
+use parley::layout::{Alignment, AlignmentOptions, Cluster, IndentOptions, PositionedLayoutItem};
 use parley::style::{FontFamily, FontFamilyName, FontStyle, LineHeight, OverflowWrap, StyleProperty};
 use parley::style::{BaselineShift, VerticalAlign};
 use parley::editing::{Cursor, Selection};
@@ -732,14 +732,22 @@ impl TextLayout {
         let Some((block, cursor)) = self.block(spot) else { return spot };
         let layout = &block.layout;
         let here = |cursor: Cursor| Spot::new(spot.paragraph, block.text.to_typed(cursor.index()));
-        let next = |to: Spot, other: Option<Spot>| if to == spot { other.unwrap_or(to) } else { to };
+        // Only the ends of a paragraph lead to another one.
+        let is_at_end = spot.at == 0 || spot.at >= self.length(spot.paragraph);
+        let next = |to: Spot, other: Option<Spot>| if to == spot && is_at_end { other.unwrap_or(to) } else { to };
+        // Where a line wraps, a step can lead from its end to the start of the next one, which is the
+        // same place in the text. A capital can also stand for two letters.
+        let moved = |step: &dyn Fn(&Cursor) -> Cursor| {
+            let mut steps = std::iter::successors(Some(cursor), |cursor| Some(step(cursor))).skip(1).take(4);
+            steps.find(|to| here(*to) != spot).map_or(spot, here)
+        };
         let start_of_next =
             (spot.paragraph + 1 < self.blocks.len()).then(|| Spot::new(spot.paragraph + 1, 0));
         let end_of_last = spot.paragraph.checked_sub(1).map(|p| Spot::new(p, self.length(p)));
         let one = Selection::from(cursor);
         match step {
-            Step::Left => next(here(cursor.previous_visual(layout)), end_of_last),
-            Step::Right => next(here(cursor.next_visual(layout)), start_of_next),
+            Step::Left => next(moved(&|cursor| cursor.previous_visual(layout)), end_of_last),
+            Step::Right => next(moved(&|cursor| cursor.next_visual(layout)), start_of_next),
             Step::WordLeft => next(here(cursor.previous_logical_word(layout)), end_of_last),
             Step::WordRight => next(here(cursor.next_logical_word(layout)), start_of_next),
             Step::LineStart => here(one.line_start(layout, false).focus()),
@@ -781,6 +789,32 @@ impl TextLayout {
                 Spot::new(paragraph, block.text.to_typed(cursor.index()))
             }
         }
+    }
+
+    /// How far a key deletes. Unlike the cursor, this goes by the order of the letters and not by
+    /// where they are, which is not the same in Arabic and Hebrew.
+    pub fn reach_of_key(&self, spot: Spot, step: Step) -> Spot {
+        let Some((block, cursor)) = self.block(spot).filter(|_| matches!(step, Step::Left | Step::Right)) else {
+            return self.step(spot, step);
+        };
+        let is_back = step == Step::Left;
+        if spot.at == if is_back { 0 } else { self.length(spot.paragraph) } {
+            return match is_back {
+                true => spot.paragraph.checked_sub(1).map_or(spot, |p| Spot::new(p, self.length(p))),
+                false if spot.paragraph + 1 < self.blocks.len() => Spot::new(spot.paragraph + 1, 0),
+                false => spot,
+            };
+        }
+        let mut at = cursor.index();
+        while let Some(index) = if is_back { at.checked_sub(1) } else { Some(at) } {
+            let Some(cluster) = Cluster::from_byte_index(&block.layout, index) else { break };
+            at = if is_back { cluster.text_range().start } else { cluster.text_range().end };
+            let to = Spot::new(spot.paragraph, block.text.to_typed(at));
+            if to != spot {
+                return to;
+            }
+        }
+        spot
     }
 
     /// The bytes in a paragraph.
@@ -1741,5 +1775,49 @@ mod tests {
             assert!(width(heavy, false) > width(plain, false) + 1.0, "{heavy} is not heavy");
         }
         assert_eq!(width("Source Sans Pro Black", true), width("Source Sans Pro Black", false));
+    }
+
+    #[test]
+    fn the_cursor_goes_letter_by_letter_across_lines() {
+        let look = crate::blank::new(&crate::blank::DESIGNS[0]);
+        let scene = look.scene(0);
+        let mut words = scene.shapes.iter().find_map(|s| s.words.clone()).unwrap();
+        let chinese = "\u{4E2D}\u{6587}\u{6BB5}\u{843D}".repeat(12);
+        let latin = "some words that need several lines ".repeat(4);
+        let caps = Style { caps: crate::words::Caps::All, ..words.paragraphs[0].end.clone() };
+        let first = words.paragraphs[0].clone();
+        words.paragraphs = [("before", false), (&chinese, false), (&latin, false), (&latin, true), ("stra\u{DF}e", true)]
+            .map(|(text, is_caps)| {
+                let style = if is_caps { caps.clone() } else { first.end.clone() };
+                crate::words::Paragraph { pieces: vec![Piece { text: text.to_owned(), style }], ..first.clone() }
+            })
+            .to_vec();
+        let layout = TextLayout::new(&words, 500.0, 400.0);
+        assert!(layout.breaks().iter().filter(|lines| lines.len() > 1).count() >= 3);
+        let places = |p: usize| {
+            let text = words.paragraphs[p].text();
+            let mut all: Vec<Spot> = text.char_indices().map(|(at, _)| Spot::new(p, at)).collect();
+            all.push(Spot::new(p, text.len()));
+            all
+        };
+        let all: Vec<Spot> = (0..words.paragraphs.len()).flat_map(places).collect();
+        for pair in all.windows(2) {
+            assert_eq!(layout.step(pair[1], Step::Left), pair[0], "left of {:?}", pair[1]);
+            assert_eq!(layout.step(pair[0], Step::Right), pair[1], "right of {:?}", pair[0]);
+            assert_eq!(layout.reach_of_key(pair[1], Step::Left), pair[0], "before {:?}", pair[1]);
+            assert_eq!(layout.reach_of_key(pair[0], Step::Right), pair[1], "behind {:?}", pair[0]);
+        }
+        for &spot in &all {
+            for step in [Step::LineStart, Step::LineEnd, Step::Up, Step::Down, Step::WordLeft, Step::WordRight] {
+                let to = layout.step(spot, step);
+                let is_near = to.paragraph == spot.paragraph
+                    || matches!(step, Step::Up | Step::WordLeft) && to.paragraph + 1 == spot.paragraph
+                    || matches!(step, Step::Down | Step::WordRight) && to.paragraph == spot.paragraph + 1;
+                assert!(is_near, "{step:?} of {spot:?} is {to:?}");
+                let is_at_edge = spot.at == 0 || spot.at == words.paragraphs[spot.paragraph].text().len();
+                let is_word = matches!(step, Step::WordLeft | Step::WordRight);
+                assert!(!is_word || is_at_edge || to.paragraph == spot.paragraph, "{step:?} of {spot:?} is {to:?}");
+            }
+        }
     }
 }
