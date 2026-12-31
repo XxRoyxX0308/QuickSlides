@@ -37,6 +37,7 @@ pub mod edit;
 pub mod embedded;
 pub mod export;
 pub mod film;
+pub mod flat;
 pub mod google;
 pub mod handles;
 pub mod icon;

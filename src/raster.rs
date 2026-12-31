@@ -7,7 +7,7 @@ use crate::images::Image;
 use parley::FontData;
 use skrifa::color::{Brush, ColorPainter, CompositeMode};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, Target};
 use skrifa::raw::types::BoundingBox;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::cell::RefCell;
@@ -191,11 +191,12 @@ pub fn open_font(font: &FontData) -> Option<FontRef<'_>> {
 }
 
 /// Outlines are kept at this size and scaled when drawing.
-const OUTLINE_SIZE: f32 = 1000.0;
+pub const OUTLINE_SIZE: f32 = 1000.0;
 
 type OutlineKey = (u64, u32, u32, Vec<i16>);
 
-fn outline(data: &FontData, font: &FontRef, glyph: GlyphId, coords: &[i16]) -> Option<Arc<Path>> {
+/// The form of a letter at [`OUTLINE_SIZE`], with its baseline at 0.
+pub fn outline(data: &FontData, font: &FontRef, glyph: GlyphId, coords: &[i16]) -> Option<Arc<Path>> {
     thread_local! {
         static OUTLINES: RefCell<HashMap<OutlineKey, Option<Arc<Path>>>> = RefCell::default();
     }
@@ -204,12 +205,43 @@ fn outline(data: &FontData, font: &FontRef, glyph: GlyphId, coords: &[i16]) -> O
         if outlines.len() > 20_000 {
             outlines.clear();
         }
-        let draw = || draw_outline(font, glyph, OUTLINE_SIZE, coords).map(Arc::new);
+        let draw = || {
+            let assembled = with_assembler(data, font, |assembler| draw_assembled(font, glyph, assembler?));
+            assembled.or_else(|| draw_outline(font, glyph, OUTLINE_SIZE, coords)).map(Arc::new)
+        };
         outlines.entry(key).or_insert_with(draw).clone()
     })
 }
 
-/// The form of a letter, with its baseline at 0.
+/// Some older fonts, such as the one for Kai that comes with Windows, only have loose strokes. A small
+/// program in the font puts them into their places. This starts it, for fonts that need it.
+pub fn assembler(font: &FontRef) -> Option<HintingInstance> {
+    let outlines = font.outline_glyphs();
+    if !outlines.require_interpreter() {
+        return None;
+    }
+    let options = HintingOptions { engine: Engine::Interpreter, target: Target::Mono };
+    HintingInstance::new(&outlines, Size::new(OUTLINE_SIZE), LocationRef::default(), options).ok()
+}
+
+/// The same, but only once for each font.
+pub fn with_assembler<T>(data: &FontData, font: &FontRef, work: impl FnOnce(Option<&HintingInstance>) -> T) -> T {
+    thread_local! {
+        static KNOWN: RefCell<HashMap<(u64, u32), Option<HintingInstance>>> = RefCell::default();
+    }
+    KNOWN.with_borrow_mut(|known| {
+        work(known.entry((data.data.id(), data.index)).or_insert_with(|| assembler(font)).as_ref())
+    })
+}
+
+/// The form of a letter at [`OUTLINE_SIZE`], with all strokes in their places.
+pub fn draw_assembled(font: &FontRef, glyph: GlyphId, assembler: &HintingInstance) -> Option<Path> {
+    let mut pen = GlyphPen(PathBuilder::new());
+    font.outline_glyphs().get(glyph)?.draw(DrawSettings::hinted(assembler, false), &mut pen).ok()?;
+    pen.0.finish()
+}
+
+/// The form of a letter as it is in the font.
 pub fn draw_outline(font: &FontRef, glyph: GlyphId, size: f32, coords: &[i16]) -> Option<Path> {
     let coords: Vec<NormalizedCoord> = coords.iter().map(|c| NormalizedCoord::from_bits(*c)).collect();
     let mut pen = GlyphPen(PathBuilder::new());

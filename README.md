@@ -160,7 +160,7 @@ the slides are drawn from there. This is why nothing gets lost.
 | `render.rs`, `text.rs` | Drawing a scene and its text |
 | `embedded.rs` | Fonts that come inside a presentation |
 | `google.rs`, `canva.rs` | What files need to look the same in Google Slides and in Canva |
-| `canvas.rs`, `raster.rs`, `pdf.rs` | What to draw on: a picture or a PDF |
+| `canvas.rs`, `raster.rs`, `pdf.rs`, `flat.rs` | What to draw on: a picture or a PDF, with fonts for it |
 | `blank.rs` | New presentations |
 | `open.rs` | Opening files of all kinds |
 | `ppt.rs`, `ppt_shapes.rs` | Reading PowerPoint 97 to 2003 |

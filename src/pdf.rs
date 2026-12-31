@@ -3,6 +3,7 @@
 use crate::canvas::{Area, Canvas, Glyph, Letters, Paint};
 use crate::colors::Color;
 use crate::deck::Deck;
+use crate::flat;
 use crate::images::Image;
 use crate::raster;
 use crate::render;
@@ -171,6 +172,9 @@ impl PdfCanvas<'_, '_> {
         let axes: Vec<(Tag, f32)> =
             letters.axes.iter().map(|(name, value)| (Tag::new(name), *value)).collect();
         let open = || {
+            if let Some(whole) = flat::assemble(letters.font) {
+                return Font::new(whole.into(), 0);
+            }
             let (data, _) = letters.font.data.clone().into_raw_parts();
             Font::new_variable(data.into(), letters.font.index, &axes)
         };
@@ -182,9 +186,10 @@ impl PdfCanvas<'_, '_> {
         let Some(font) = raster::open_font(letters.font) else { return };
         for glyph in &letters.glyphs {
             let id = skrifa::GlyphId::new(glyph.id);
-            if let Some(shape) = raster::draw_outline(&font, id, letters.size, letters.coords) {
+            if let Some(shape) = raster::outline(letters.font, &font, id, letters.coords) {
+                let scale = letters.size / raster::OUTLINE_SIZE;
                 let place = at.pre_concat(Transform::from_row(1.0, 0.0, letters.slant, 1.0, glyph.x, glyph.y));
-                self.fill(&shape, &Paint::Solid(letters.color), FillRule::Winding, place);
+                self.fill(&shape, &Paint::Solid(letters.color), FillRule::Winding, place.pre_scale(scale, scale));
             }
         }
     }
