@@ -18,9 +18,13 @@ at the top.
 | OpenDocument, from LibreOffice and others (`.odp`) | yes | as a new `.pptx` |
 | PDF, PNG, JPG | no | yes |
 
-A PowerPoint file only changes where you change it. Whatever QuickSlides does not
+What PowerPoint shows only changes where you change it. Whatever QuickSlides does not
 know, such as animations and macros, stays in the file as it was. Files of the
 other kinds are never touched: their slides go into a new file.
+
+A saved file looks the same in PowerPoint, in Google Slides and in Canva. Where those
+two would show something in another way, the file has a version for them next to the
+one for PowerPoint, and every program takes its own. This makes files a bit larger.
 
 Files from Google Slides (File, Download, `.pptx`) look like they do there: lines
 have the same height and break in the same places, and fonts that come inside the
@@ -36,15 +40,21 @@ Google Slides makes the lines of files from Canva too high and does not know som
 fonts. A file that QuickSlides saves tells it where the lines are, where they end and which
 similar font to use, and videos become pictures there that link to them.
 
-Canva puts text a bit higher or lower than other programs. A file that QuickSlides saves has
-a version of its texts for Canva, too, which other programs never show. Files from PowerPoint
-do not get these versions, and change only where you change them.
+Canva puts text a bit higher or lower than other programs, and its version of a text makes up
+for that. Charts are pictures there, and a line, a table, a SmartArt drawing or a shape with
+text can become a group of several things. Text gets a similar font if Canva does not have its
+own one or shows it in the wrong place, as it does with Cambria.
 
 PowerPoint gets some fonts from the internet. Two that many of its templates have,
 Selawik and Source Sans Pro, come with QuickSlides, so these slides look right on
 computers that do not have the fonts. Google Slides does not know them. A new file that
 QuickSlides makes tells it which similar font to use, and PowerPoint still shows the
-right one.
+right one. For some other fonts, such as Aptos and Century Gothic, QuickSlides knows how
+wide their letters are. Another font is shown when they are missing, but lines still end at
+the same words.
+
+Some things that PowerPoint can do are not drawn: shapes and pictures turned in 3D, soft
+edges, glow and curved text. They stay in the file.
 
 ## What it can do
 
@@ -63,6 +73,7 @@ right one.
 - Write notes, and present on the whole screen
 - Play videos and sounds right on the slide, from the file or from YouTube
 - Export as PDF, in which text can be selected, or as pictures
+- Save files that look the same in PowerPoint, Google Slides and Canva
 - Undo everything
 
 ## Using it
@@ -156,10 +167,12 @@ the slides are drawn from there. This is why nothing gets lost.
 | `edit.rs`, `typing.rs` | Changes to the things on a slide, and to text |
 | `scene.rs` | A slide with everything looked up, ready to be drawn |
 | `shapes.rs`, `colors.rs`, `style.rs`, `words.rs`, `table.rs`, `chart.rs`, `numbers.rs` | What a scene is made of |
-| `images.rs`, `metafile.rs` | Pictures, and old Windows drawings |
+| `images.rs`, `metafile.rs`, `svg.rs` | Pictures, old Windows drawings and icons |
 | `render.rs`, `text.rs` | Drawing a scene and its text |
+| `widths.rs` | How wide letters are in fonts that are often missing |
 | `embedded.rs` | Fonts that come inside a presentation |
-| `google.rs`, `canva.rs` | What files need to look the same in Google Slides and in Canva |
+| `google.rs`, `canva.rs`, `canva_text.rs`, `canva_table.rs` | What files need to look the same in Google Slides and in Canva |
+| `plain.rs`, `drawn.rs` | Simple shapes and pictures in place of what only PowerPoint knows |
 | `canvas.rs`, `raster.rs`, `pdf.rs`, `flat.rs` | What to draw on: a picture or a PDF, with fonts for it |
 | `blank.rs` | New presentations |
 | `open.rs` | Opening files of all kinds |

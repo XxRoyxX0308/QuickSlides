@@ -84,7 +84,8 @@ struct Series {
     line: Option<Line>,
     has_fill: bool,
     points: Vec<(usize, Color)>,
-    has_markers: bool,
+    /// The sign at every point, and its size.
+    marker: Option<(String, f32)>,
     is_smooth: bool,
     labels: Option<Labels>,
     format: String,
@@ -134,6 +135,7 @@ pub fn read(part: &str, outside: &Look) -> Option<Chart> {
         underline: false,
         strike: false,
         color: text_color,
+        hollow: None,
         highlight: None,
         latin: look.font("+mn-lt", None),
         asian: look.font("+mn-ea", None),
@@ -141,6 +143,7 @@ pub fn read(part: &str, outside: &Look) -> Option<Chart> {
         language: None,
         shift: 0.0,
         spacing: 0.0,
+        kerning: true,
         caps: Caps::None,
         link: None,
     };
@@ -160,12 +163,13 @@ pub fn read(part: &str, outside: &Look) -> Option<Chart> {
     let title = chart.child("c:title");
     let is_titled = !chart.child("c:autoTitleDeleted").is_some_and(|e| e.flag("val") == Some(true));
     let only = plots.iter().flat_map(|p| &p.series);
-    let title_text = title.map(|t| rich_text(t).unwrap_or_else(|| {
-        // A chart with a single row of numbers is named after that.
-        let mut names = only.map(|s| s.name.clone());
-        let first = names.next().filter(|_| names.next().is_none());
-        first.unwrap_or_else(|| "Chart Title".to_owned())
-    }));
+    // A chart with a single row of numbers is named after that.
+    let mut names = only.map(|s| s.name.clone());
+    let first = names.next().filter(|_| names.next().is_none());
+    let title_text = match title {
+        Some(title) => Some(rich_text(title).or(first).unwrap_or_else(|| "Chart Title".to_owned())),
+        None => first,
+    };
     let legend = chart.child("c:legend").map(|e| Legend {
         side: match e.child("c:legendPos").and_then(|p| p.attr("val")) {
             Some("l") => Side::Left,
@@ -355,7 +359,7 @@ fn read_plot(e: &Element, style: &Style, look: &Look, index: &mut usize) -> Opti
                 Some((value(point, "c:idx")? as usize, fill.color()?))
             })
             .collect();
-        if varies {
+        if varies && fill.is_none() {
             for i in 0..values.len() {
                 if !points.iter().any(|p| p.0 == i) {
                     points.push((i, usual_color(&look.palette, i)));
@@ -363,6 +367,15 @@ fn read_plot(e: &Element, style: &Style, look: &Look, index: &mut usize) -> Opti
             }
         }
         let symbol = ser.at(&["c:marker", "c:symbol"]).and_then(|s| s.attr("val"));
+        let has_marker = match kind {
+            Kind::Lines => symbol.is_some() || is_on(e, "c:marker"),
+            Kind::Scatter => true,
+            Kind::Radar => symbol.is_some(),
+            _ => false,
+        };
+        let marker = symbol.filter(|symbol| *symbol != "auto").unwrap_or(MARKERS[order % MARKERS.len()]);
+        let marker_size = ser.child("c:marker").and_then(|marker| value(marker, "c:size"));
+        let marker_size = marker_size.unwrap_or(if symbol.is_some() { 5.0 } else { 7.0 }) as f32;
         let usual_line = Line::solid(2.25, color);
         series.push(Series {
             name: ser.child("c:tx").map(text_values).and_then(|t| t.0.into_iter().next()).unwrap_or_default(),
@@ -385,12 +398,7 @@ fn read_plot(e: &Element, style: &Style, look: &Look, index: &mut usize) -> Opti
                 _ => fill != Some(Fill::None),
             },
             points,
-            has_markers: match kind {
-                Kind::Lines => symbol.map_or(is_on(e, "c:marker"), |s| s != "none"),
-                Kind::Scatter => symbol != Some("none"),
-                Kind::Radar => symbol.is_some_and(|s| s != "none"),
-                _ => false,
-            },
+            marker: (has_marker && marker != "none").then(|| (marker.to_owned(), marker_size)),
             is_smooth: is_on(ser, "c:smooth"),
             labels: if ser.child("c:dLbls").is_some() { labels(ser) } else { general.clone() },
             format,
@@ -455,6 +463,9 @@ fn number_values(e: &Element) -> (Vec<Option<f64>>, String) {
     (texts.into_iter().map(number).collect(), format)
 }
 
+/// The signs that PowerPoint gives to one series after the other.
+const MARKERS: [&str; 6] = ["diamond", "square", "triangle", "x", "star", "circle"];
+
 /// The numbers along an axis.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Scale {
@@ -464,7 +475,7 @@ struct Scale {
 }
 
 impl Scale {
-    /// Finds round numbers around the values, with room for about `count` steps.
+    /// Finds round numbers around the values with at most `count` steps, like PowerPoint.
     fn new(low: f64, high: f64, axis: Option<&Axis>, count: f64) -> Scale {
         let (mut from, mut to) = if low.is_finite() && high.is_finite() { (low, high) } else { (0.0, 1.0) };
         // Bars and lines begin at zero, unless all values are far from it.
@@ -477,24 +488,31 @@ impl Scale {
         if from == to {
             to = from + 1.0;
         }
-        let from = axis.and_then(|a| a.low).unwrap_or(from);
-        let to = axis.and_then(|a| a.high).unwrap_or(to).max(from + 1e-9);
-        let round = |rough: f64| {
-            let size = 10f64.powf(rough.log10().floor());
-            [1.0, 2.0, 5.0, 10.0].map(|s| s * size).into_iter().find(|s| *s >= rough * 0.999).unwrap()
+        // The highest bar does not touch the top.
+        let size = to - from;
+        if from > 0.0 { from -= size / 2.0 } else if from < 0.0 { from -= size * 0.05 }
+        if to < 0.0 { to += size / 2.0 } else if to > 0.0 { to += size * 0.05 }
+        let (fixed_low, fixed_high) = (axis.and_then(|a| a.low), axis.and_then(|a| a.high));
+        let from = fixed_low.unwrap_or(from);
+        let to = fixed_high.unwrap_or(to).max(from + 1e-9);
+        let ends = |step: f64| {
+            let low = fixed_low.unwrap_or_else(|| (from / step + 1e-9).floor() * step);
+            let high = fixed_high.unwrap_or_else(|| (to / step - 1e-9).ceil() * step);
+            (low, high.max(low + step * 0.01))
         };
-        let step = axis.and_then(|a| a.step).unwrap_or_else(|| round((to - from) / count.max(1.0)));
-        let step = if (to - from) / step > 200.0 { round((to - from) / 10.0) } else { step };
-        let is_fixed = |end: Option<f64>| end.is_some();
-        let low = if is_fixed(axis.and_then(|a| a.low)) { from } else { (from / step + 1e-9).floor() * step };
-        let mut high = (to / step - 1e-9).ceil() * step;
-        if is_fixed(axis.and_then(|a| a.high)) {
-            high = to;
-        } else if to > 0.0 && high - to < step * 0.05 {
-            // The highest bar does not touch the top.
-            high += step;
-        }
-        Scale { low, high: high.max(low + step * 0.01), step }
+        let fits = |step: &f64, count: f64| {
+            let (low, high) = ends(*step);
+            (high - low) / step <= count + 1e-6
+        };
+        let round = |count: f64| {
+            let size = 10f64.powf(((to - from) / count).log10().floor());
+            let steps = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0].map(|s| s * size);
+            steps.into_iter().find(|step| fits(step, count)).unwrap_or(size * 50.0)
+        };
+        let step = axis.and_then(|a| a.step).filter(|step| fits(step, 200.0));
+        let step = step.unwrap_or_else(|| round(count.max(1.0)));
+        let (low, high) = ends(step);
+        Scale { low, high, step }
     }
 
     fn place(&self, value: f64) -> f32 {
@@ -604,9 +622,11 @@ impl Chart {
         let mut board = Board { canvas, at };
         let mut area = [8.0, 8.0, width - 8.0, height - 8.0];
         if let Some(title) = &self.title {
-            let label = Label::new(title, &self.title_style);
-            board.text(title, &self.title_style, width / 2.0, area[1], (0.5, 0.0));
-            area[1] += label.height() + 6.0;
+            for part in wrap(title, &self.title_style, width * 0.8) {
+                board.text(&part, &self.title_style, width / 2.0, area[1], (0.5, 0.0));
+                area[1] += Label::new(&part, &self.title_style).height();
+            }
+            area[1] += 6.0;
         }
         self.draw_legend(&mut board, &mut area);
         let inner = self.inner.map(|[x, y, w, h]| {
@@ -767,7 +787,7 @@ impl Chart {
             } else if let Some(line) = &series.line {
                 board.stroke(ring(&far), line);
             }
-            if series.has_markers {
+            if series.marker.is_some() {
                 (0..count).for_each(|i| series.marker(board, on(i, far(i)), i));
             }
         }
@@ -809,14 +829,25 @@ impl Chart {
             if known.is_none() {
                 let same = self.plots.iter().filter(|p| self.axis(p, true).map(|a| a.id.as_str()) == id);
                 let (low, high) = range(same.flat_map(Plot::extremes));
-                let length = if is_sideways { area[2] - area[0] } else { area[3] - area[1] };
+                let area = fixed.unwrap_or(area);
                 let is_share = plot.stack == Stack::Share;
                 let format = plot.series.first().map(|s| s.format.clone()).unwrap_or_default();
                 let format = axis.and_then(|a| a.format.clone()).unwrap_or(format);
                 let format = if is_share { "0%".to_owned() } else { format };
-                let count = (length / if is_sideways { 60.0 } else { 32.0 }).clamp(2.0, 10.0);
+                // As many numbers as there is room for, but not more than ten steps.
+                let style = axis.map_or(&self.style, |a| &a.style);
+                let size = style.size as f32;
+                let count = if is_sideways {
+                    let widest = numbers::format(high, &format);
+                    let names = if fixed.is_none() { 0.75 } else { 1.0 };
+                    (area[2] - area[0]) * names / (Label::new(&widest, style).width() + size * 1.2)
+                } else {
+                    let names = if fixed.is_none() { size * 2.0 } else { 0.0 };
+                    (area[3] - area[1] - names) / (size * 1.4)
+                };
+                let count = count.clamp(2.0, 10.0);
                 let scale = match is_share {
-                    true => Scale { low: low.min(0.0).floor(), high: 1.0, step: if count > 6.0 { 0.1 } else { 0.25 } },
+                    true => Scale { low: low.min(0.0).floor(), high: 1.0, step: if count > 9.9 { 0.1 } else { 0.2 } },
                     false => Scale::new(low, high, axis, count as f64),
                 };
                 scales.push((axis, scale, format));
@@ -862,7 +893,8 @@ impl Chart {
                 }
             }
         }
-        let mut is_slanted = false;
+        // Names that are too long go into several lines, or they are turned.
+        let mut turn = 0.0_f32;
         if let Some(axis) = category {
             let title = axis.title.as_ref().map_or(0.0, |_| line(&axis.style) + 4.0);
             let own = widest(&category_texts, &axis.style);
@@ -870,10 +902,19 @@ impl Chart {
                 inner[0] += title + if shows(category) { own.min((area[2] - area[0]) * 0.4) + 8.0 } else { 0.0 };
             } else {
                 let room = (inner[2] - inner[0]) / category_texts.len().max(1) as f32;
-                is_slanted = !is_scatter && own > room * 2.2 && own > 24.0;
-                let height = if is_slanted { (own * 0.72).min((area[3] - area[1]) * 0.35) } else { line(&axis.style) };
-                // Names that are a little too long go into two lines.
-                let height = if !is_slanted && !is_scatter && own > room { height * 2.0 } else { height };
+                let parts = category_texts.iter().map(|text| wrap(text, &axis.style, room));
+                let parts: Vec<String> = if is_scatter { Vec::new() } else { parts.flatten().collect() };
+                if widest(&parts, &axis.style) > room {
+                    turn = if room > line(&axis.style) * 1.42 { 45.0 } else { 90.0 };
+                }
+                let height = if turn > 0.0 {
+                    let height = own * turn.to_radians().sin() + if turn < 90.0 { line(&axis.style) * 0.7 } else { 0.0 };
+                    height.min((area[3] - area[1]) * 0.35)
+                } else {
+                    let count = |text| wrap(text, &axis.style, room).len();
+                    let most = category_texts.iter().map(|text| count(text)).max().filter(|_| !is_scatter);
+                    line(&axis.style) * most.unwrap_or(1) as f32
+                };
                 inner[3] -= title + if shows(category) { height + 5.0 } else { 0.0 };
             }
         }
@@ -1004,16 +1045,21 @@ impl Chart {
         }
         // If there are too many names, only some are shown.
         let room = if is_sideways { bottom - top } else { right - left } / count as f32;
-        let needed = if is_sideways || is_slanted { line(&axis.style) } else { 12.0 };
+        let needed = if is_sideways || turn > 0.0 { line(&axis.style) * 0.9 } else { 12.0 };
         let every = (needed / room.max(0.01)).ceil().max(1.0) as usize;
+        let has_wide_areas = count > 1 && self.plots.iter().all(|plot| plot.kind == Kind::Areas);
         for (i, text) in category_texts.iter().enumerate().step_by(every) {
-            let place = category_place((i as f32 + 0.5) / count as f32);
+            let place = category_place(match has_wide_areas {
+                true => i as f32 / (count - 1) as f32,
+                false => (i as f32 + 0.5) / count as f32,
+            });
             if is_sideways {
                 board.text(text, &axis.style, left - 5.0, place, (1.0, 0.5));
-            } else if is_slanted {
+            } else if turn > 0.0 {
                 let label = Label::new(text, &axis.style);
-                let at = board.at.pre_translate(place + 2.0, bottom + 5.0).pre_rotate(-45.0);
-                label.draw(board.canvas, at.pre_translate(-label.width(), 0.0));
+                let up = if turn < 90.0 { 0.0 } else { label.height() / 2.0 };
+                let at = board.at.pre_translate(place, bottom + 5.0).pre_rotate(-turn);
+                label.draw(board.canvas, at.pre_translate(-label.width(), -up));
             } else {
                 for (index, line_text) in wrap(text, &axis.style, room * every as f32).iter().enumerate() {
                     let y = bottom + 4.0 + index as f32 * line(&axis.style);
@@ -1024,17 +1070,17 @@ impl Chart {
     }
 }
 
-/// Puts a name into at most two lines.
+/// Puts a text into as many lines as it needs. Words stay whole.
 fn wrap(text: &str, style: &Style, room: f32) -> Vec<String> {
-    if Label::new(text, style).width() <= room {
-        return vec![text.to_owned()];
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split(' ') {
+        let longer = lines.last().map(|line| format!("{line} {word}"));
+        match longer.filter(|longer| Label::new(longer, style).width() <= room) {
+            Some(longer) => *lines.last_mut().expect("there is one") = longer,
+            None => lines.push(word.to_owned()),
+        }
     }
-    let middle = text.len() / 2;
-    let space = text.match_indices(' ').min_by_key(|(at, _)| at.abs_diff(middle));
-    match space {
-        Some((at, _)) => vec![text[..at].to_owned(), text[at + 1..].to_owned()],
-        None => vec![text.to_owned()],
-    }
+    lines
 }
 
 fn range(values: impl Iterator<Item = f64>) -> (f64, f64) {
@@ -1076,7 +1122,31 @@ impl Series {
     }
 
     fn marker(&self, board: &mut Board, (x, y): (f32, f32), index: usize) {
-        board.fill(PathBuilder::from_circle(x, y, 3.0), self.color_of(index));
+        let Some((form, size)) = &self.marker else { return };
+        let (color, far) = (self.color_of(index), size / 2.0);
+        let points = |points: &[(f32, f32)]| {
+            let points: Vec<_> = points.iter().map(|p| (x + p.0 * far, y + p.1 * far)).collect();
+            polyline(&points)
+        };
+        let mut bars = |ends: &[(f32, f32)]| {
+            for end in ends {
+                board.stroke(points(&[*end, (-end.0, -end.1)]), &Line::solid(1.0, color));
+            }
+        };
+        match form.as_str() {
+            "x" => return bars(&[(1.0, 1.0), (1.0, -1.0)]),
+            "star" => return bars(&[(1.0, 1.0), (1.0, -1.0), (0.0, 1.0)]),
+            "plus" => return bars(&[(1.0, 0.0), (0.0, 1.0)]),
+            _ => {}
+        }
+        let path = match form.as_str() {
+            "diamond" => points(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
+            "square" => points(&[(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]),
+            "triangle" => points(&[(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]),
+            "dash" => points(&[(-1.0, -0.2), (1.0, -0.2), (1.0, 0.2), (-1.0, 0.2)]),
+            _ => PathBuilder::from_circle(x, y, far),
+        };
+        board.fill(path, color);
     }
 }
 
@@ -1182,7 +1252,7 @@ impl Plot {
             false => category((index as f32 + 0.5) / count as f32),
         };
         let stacks: Vec<_> = (0..count).map(|i| self.stacked(i)).collect();
-        for (number, series) in self.series.iter().enumerate().rev() {
+        for (number, series) in self.series.iter().enumerate() {
             let place = |index: usize| -> Option<(f64, f64)> {
                 match self.stack {
                     Stack::No => Some((base, series.values.get(index).copied().flatten()?)),
@@ -1211,9 +1281,7 @@ impl Plot {
                     board.stroke(path, line);
                 }
                 for (&(i, _), &at) in run.iter().zip(&tops) {
-                    if series.has_markers {
-                        series.marker(board, at, i);
-                    }
+                    series.marker(board, at, i);
                     if let Some(labels) = &series.labels {
                         let shown = series.values.get(i).copied().flatten().unwrap_or(0.0);
                         let text = labels.text(series, i, shown, None);
@@ -1242,7 +1310,7 @@ impl Plot {
                     let radius = room * 0.125 * (size / largest.max(1e-12)).sqrt() as f32;
                     let color = Color { a: 0.75, ..series.color_of(i) };
                     board.fill(PathBuilder::from_circle(at.0, at.1, radius.max(1.0)), color);
-                } else if series.has_markers {
+                } else {
                     series.marker(board, at, i);
                 }
                 if let Some(labels) = &series.labels {
@@ -1264,11 +1332,13 @@ mod tests {
         let scale = Scale::new(1.8, 5.0, None, 7.0);
         assert_eq!(scale, Scale { low: 0.0, high: 6.0, step: 1.0 });
         assert_eq!(scale.ticks().count(), 7);
-        let scale = Scale::new(-30.0, 80.0, None, 6.0);
+        let scale = Scale::new(-30.0, 80.0, None, 8.0);
         assert_eq!((scale.low, scale.high, scale.step), (-40.0, 100.0, 20.0));
-        // Values close together do not begin at zero.
-        let scale = Scale::new(980.0, 1000.0, None, 5.0);
-        assert!(scale.low >= 970.0, "{scale:?}");
+        // Values close together do not begin at zero. These numbers are from PowerPoint.
+        let scale = Scale::new(105.0, 118.0, None, 10.0);
+        assert_eq!((scale.low, scale.high, scale.step), (95.0, 120.0, 5.0));
+        let scale = Scale::new(14.0, 907.0, None, 10.0);
+        assert_eq!((scale.low, scale.high, scale.step), (0.0, 1000.0, 100.0));
         for (low, high) in [(0.0, 0.0), (f64::INFINITY, f64::NEG_INFINITY), (5.0, 5.0), (-3.0, -3.0)] {
             let scale = Scale::new(low, high, None, 5.0);
             assert!(scale.high > scale.low && scale.step > 0.0, "{scale:?}");

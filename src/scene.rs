@@ -4,7 +4,7 @@
 use crate::chart::{self, Chart};
 use crate::colors::{Color, Palette};
 use crate::media::Media;
-use crate::package::Package;
+use crate::package::{Package, Rel};
 use crate::shapes::{self, ANGLE, EMU, Geometry};
 use crate::style::{Fill, Line, Look, Picture, Shadow};
 use crate::table::{self, Table};
@@ -321,6 +321,7 @@ struct Reader<'a> {
     table_styles: Option<&'a Element>,
     slide_number: usize,
     maker: Maker,
+    is_from_powerpoint: bool,
 }
 
 /// Reads one slide, layout or master.
@@ -346,7 +347,7 @@ pub fn read(package: &Package, main: &str, slide: &str, number: usize, size: (f6
             palette.use_roles(map);
         }
         let rels = Arc::new(package.rels(part));
-        layers.insert(0, Layer { root, look: Look { package, theme, palette: palette.clone(), rels } });
+        layers.insert(0, Layer { root, look: Look { package, theme, palette: palette.clone(), rels, blends: false } });
     }
     if layers.is_empty() {
         return scene;
@@ -361,6 +362,7 @@ pub fn read(package: &Package, main: &str, slide: &str, number: usize, size: (f6
         _ if is_from_canva(package) => Maker::Canva,
         _ => Maker::PowerPoint,
     };
+    layers.iter_mut().for_each(|layer| layer.look.blends = maker == Maker::PowerPoint);
     scene.palette = layers[0].look.palette.clone();
     scene.maker = maker;
     let reader = Reader {
@@ -370,6 +372,7 @@ pub fn read(package: &Package, main: &str, slide: &str, number: usize, size: (f6
         table_styles,
         slide_number: number,
         maker,
+        is_from_powerpoint: maker == Maker::PowerPoint && made_by(package).is_some_and(|name| name.contains("PowerPoint")),
     };
 
     scene.background = reader.background();
@@ -401,9 +404,19 @@ fn is_from_google(package: &Package, master: &Element) -> bool {
     names.any(|name| name.starts_with("Google Shape;"))
 }
 
+/// The program that has written the file, by its own words.
+pub fn made_by(package: &Package) -> Option<String> {
+    let about = package.related("", "extended-properties")?;
+    Some(package.xml(&about)?.child("Application")?.text())
+}
+
 /// Canva notes its name in the file. In older files there is only the name that a design has there.
+/// Both stay when PowerPoint saves the file, but that also notes who has changed it.
 pub fn is_from_canva(package: &Package) -> bool {
     let about = |kind: &str| package.related("", kind).and_then(|part| package.xml(&part));
+    if about("core-properties").is_some_and(|notes| notes.find("lastModifiedBy").is_some()) {
+        return false;
+    }
     let is_name = |e: &Element| e.attr("name") == Some("Producer") && e.elements().any(|value| value.text() == "Canva");
     let is_design = |name: String| name.len() == 11 && name.starts_with("DA");
     about("custom-properties").is_some_and(|notes| notes.elements().any(is_name))
@@ -593,12 +606,15 @@ impl<'a> Reader<'a> {
         let reference = |name| style.and_then(|s| s.child(name));
         // A style on the shape itself counts more than the placeholders below it.
         let own = if style.is_some() { &properties[..properties.len().min(1)] } else { &properties[..] };
+        let is_background = e.attr("useBgFill").is_some_and(crate::xml::is_true);
         shape.fill = own
             .iter()
+            .take(if is_background { 1 } else { own.len() })
             .find_map(|p| match p.child("a:grpFill") {
                 Some(_) => self.group_fill(e, layer, look),
                 None => look.fill_in(p),
             })
+            .or(is_background.then_some(Fill::Background))
             .or_else(|| reference("a:fillRef").map(|r| look.fill_of_ref(r)))
             .unwrap_or_default();
         let is_line = shape.is_line();
@@ -608,6 +624,11 @@ impl<'a> Reader<'a> {
             // Canva draws lines this way, although the file cannot say so.
             line.is_inside = is_line || geometry("a:custGeom").is_some();
             line.width *= if is_line { unit.scale.0 } else { 1.0 };
+        }
+        if let (Maker::PowerPoint, Some(line)) = (self.maker, &mut shape.line)
+            && lines.first().is_some_and(|own| own.child("a:miter").is_some())
+        {
+            line.outline_tips();
         }
         shape.shadow = look.shadow(own, reference("a:effectRef"));
         if is_line {
@@ -671,12 +692,19 @@ impl<'a> Reader<'a> {
             // Slides show their number, and layouts the text that stands for it.
             slide_number: if layer == 0 || shape.placeholder.is_none() { self.slide_number } else { 0 },
             maker: self.maker,
+            has_design_links: self.is_from_powerpoint,
         };
         shape.text_turn = body.child("a:bodyPr").map_or(0.0, turn_of);
         shape.words = Some(styles.words(body));
         // Diagrams can have the text next to the shape.
         if let Some(area) = part(e, "txXfrm").map(read_frame) {
-            let (x, y) = (area.x - shape.frame.x, area.y - shape.frame.y);
+            // Its place is the one on the slide, also if the shape is turned.
+            let (middle, own) = (area.center(), shape.frame.center());
+            let (right, down) = (middle.0 - own.0, middle.1 - own.1);
+            let (sin, cos) = shape.frame.turn.to_radians().sin_cos();
+            let side = |is_flipped: bool| if is_flipped { -1.0 } else { 1.0 };
+            let x = (shape.frame.w - area.w) / 2.0 + (right * cos + down * sin) * side(shape.frame.flip_h);
+            let y = (shape.frame.h - area.h) / 2.0 + (down * cos - right * sin) * side(shape.frame.flip_v);
             shape.text_area = [x, y, x + area.w, y + area.h];
             shape.text_turn += area.turn;
         }
@@ -737,6 +765,7 @@ impl<'a> Reader<'a> {
                 bodies: Vec::new(),
                 slide_number: self.slide_number,
                 maker: self.maker,
+                has_design_links: self.is_from_powerpoint,
             };
             shape.body = Body::Table(table::read(table, &styles, self.table_styles));
         } else if let Some(chart) = data.elements().find(|e| e.name == "c:chart") {
@@ -774,9 +803,7 @@ impl<'a> Reader<'a> {
 
     /// PowerPoint saves a drawing of every diagram next to its data.
     fn diagram(&self, ids: &Element, layer: usize, look: &Look<'a>) -> Option<Vec<Shape>> {
-        let data = look.rel(ids.attr("r:dm")?)?;
-        let saved = self.package.xml(&data.target)?.find("dataModelExt")?.attr("relId")?;
-        let drawing = &look.rel(saved)?.target;
+        let drawing = &diagram_drawing(self.package, &look.rels, ids)?;
         let tree = part(self.package.xml(drawing)?, "spTree")?;
         let look = Look { rels: Arc::new(self.package.rels(drawing)), ..look.clone() };
         let mut shapes = self.shapes(tree, layer, &look, Unit::default());
@@ -784,4 +811,12 @@ impl<'a> Reader<'a> {
         shapes.iter_mut().for_each(|shape| shape.is_fixed = true);
         Some(shapes)
     }
+}
+
+/// The part with the drawing of a diagram, from the element that names its parts.
+pub fn diagram_drawing(package: &Package, rels: &[Rel], ids: &Element) -> Option<String> {
+    let rel = |id: &str| rels.iter().find(|rel| rel.id == id);
+    let data = rel(ids.attr("r:dm")?)?;
+    let saved = package.xml(&data.target)?.find("dataModelExt")?.attr("relId")?;
+    Some(rel(saved)?.target.clone())
 }

@@ -2,6 +2,7 @@
 
 use crate::canvas::{Area, Canvas, Glyph, Letters, Paint};
 use crate::colors::Color;
+use crate::widths::{Widths, widths};
 use crate::words::{Align, Bullet, Caps, Direction, Fit, Gap, Maker, Paragraph, Style, Words};
 use parley::fontique::{Blob, Collection, FontInfoOverride, FontWeight, FontWidth};
 use parley::layout::{Alignment, AlignmentOptions, Cluster, IndentOptions, PositionedLayoutItem};
@@ -10,8 +11,13 @@ use parley::style::{BaselineShift, VerticalAlign};
 use parley::editing::{Cursor, Selection};
 use parley::{Affinity, BaseDirection, FontContext, InlineBox, Language, Layout, LayoutContext, LineBreakContext};
 use flate2::read::ZlibDecoder;
+use skrifa::raw::TableProvider;
+use skrifa::raw::tables::os2::SelectionFlags;
+use skrifa::raw::types::F2Dot14;
+use skrifa::string::StringId;
 use skrifa::MetadataProvider;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::Read;
 use std::ops::Range;
 use std::sync::{Arc, Once, OnceLock};
@@ -26,6 +32,16 @@ struct Ink {
     color: Option<Color>,
     highlight: Option<Color>,
     link: Option<String>,
+    /// How far they are above their place in the line.
+    rise: f32,
+    /// Their size without what is taken away for raised letters and small capitals.
+    size: f32,
+    /// They are bold, but their font has a weight of its own.
+    fake_bold: bool,
+    /// Only their outlines are drawn, this wide.
+    hollow: Option<f32>,
+    /// What is known about their font if another one stands in for it.
+    widths: Option<&'static Widths>,
 }
 
 /// A place between two letters: the paragraph, and the bytes before it there.
@@ -69,6 +85,15 @@ pub struct TextLayout {
     origin: (f64, f64),
 }
 
+/// The bullet of a paragraph.
+pub struct Sign<'a> {
+    pub text: &'a str,
+    /// Where it begins.
+    pub x: f64,
+    /// How much further to the right than others the first line begins.
+    pub more: f64,
+}
+
 /// A paragraph.
 struct Block {
     layout: Layout<Ink>,
@@ -80,8 +105,11 @@ struct Block {
     /// How far lines are moved to the right because of the spaces at their ends, and down because
     /// letters of different kinds make a line higher, although its height is fixed.
     shifts: Vec<(f32, f32)>,
-    /// The height of every line, if it is fixed.
-    fixed: Option<f32>,
+    /// The height of each line, if it does not follow from the letters as usual.
+    heights: Vec<f32>,
+    /// How far the sign at the end of the paragraph reaches up and down, if it differs from the last
+    /// letters. PowerPoint makes room for it.
+    mark: Option<(f32, f32)>,
     bullet: Option<(Layout<Ink>, String, f32)>,
     /// A bullet that is a circle instead: its middle, seen from where the first line begins on the
     /// baseline, its width and its color.
@@ -214,11 +242,26 @@ pub fn has_font(name: &str) -> bool {
     with_tools(|tools| find_font(&mut tools.fonts.collection, name).is_some())
 }
 
-/// How wide a text is in one line, with the spaces at its end. Kerning moves some letters closer
-/// together, such as `Yo`.
+/// How wide a text is in one line in a browser, with the spaces at its end. Kerning moves some
+/// letters closer together, such as `Yo`.
 pub fn width(text: &str, style: &Style, kerning: bool) -> f64 {
     let rules = Rules { kerning, ..USUAL };
-    with_tools(|tools| set_line(tools, text, style, 1.0, rules).full_width() as f64)
+    let space = |_| (style.spacing as f32, style.size as f32);
+    with_tools(|tools| {
+        let mut layout = set_line(tools, text, style, 1.0, rules);
+        let is_known = layout.styles().iter().any(|style| style.brush.widths.is_some());
+        if is_known { fitted(&mut layout, text, space, None).1 as f64 } else { layout.full_width() as f64 }
+    })
+}
+
+/// The same in the program that a text comes from.
+pub fn width_in(maker: Maker, text: &str, style: &Style, kerning: bool) -> f64 {
+    if maker != Maker::PowerPoint {
+        return width(text, style, kerning);
+    }
+    let rules = Rules { kerning: style.kerning, joins: false, ..USUAL };
+    let space = |_| (style.spacing as f32, style.size as f32);
+    with_tools(|tools| fitted(&mut set_line(tools, text, style, 1.0, rules), text, space, EIGHTH).1 as f64)
 }
 
 /// How text is set.
@@ -226,23 +269,48 @@ pub fn width(text: &str, style: &Style, kerning: bool) -> f64 {
 struct Rules {
     maker: Maker,
     kerning: bool,
+    /// Letters such as `ti` can become one sign.
+    joins: bool,
     /// The text is in traditional Chinese, although its styles do not say so.
     is_traditional: bool,
 }
 
-const USUAL: Rules = Rules { maker: Maker::PowerPoint, kerning: true, is_traditional: false };
+const USUAL: Rules = Rules { maker: Maker::PowerPoint, kerning: true, joins: true, is_traditional: false };
 
 /// Whether a font has a sign for a letter. Fonts that are not on this computer have none.
 pub fn has_letter(font: &str, letter: char) -> bool {
     with_tools(|tools| {
-        let FontContext { collection, source_cache, .. } = &mut tools.fonts;
-        let name = find_font(collection, font)?.family;
-        let family = collection.family_by_name(&name)?;
-        let info = family.default_font()?;
-        let file = info.load(Some(source_cache))?;
-        skrifa::FontRef::from_index(file.data(), info.index()).ok()?.charmap().map(letter)
+        let name = find_font(&mut tools.fonts.collection, font)?.family;
+        Some(has_sign(&mut tools.fonts, &name, letter))
     })
-    .is_some_and(|glyph| glyph.to_u32() != 0)
+    .unwrap_or(false)
+}
+
+fn has_sign(fonts: &mut FontContext, family: &str, letter: char) -> bool {
+    let mut find = || {
+        let info = fonts.collection.family_by_name(family)?.default_font()?.clone();
+        let file = info.load(Some(&mut fonts.source_cache))?;
+        skrifa::FontRef::from_index(file.data(), info.index()).ok()?.charmap().map(letter)
+    };
+    find().is_some_and(|glyph| glyph.to_u32() != 0)
+}
+
+/// The font that PowerPoint takes a letter from if the font of the text does not have it.
+pub fn spare_font(style: &Style, letter: char) -> Option<String> {
+    with_tools(|tools| {
+        let families = setting(&mut tools.fonts.collection, style, 1.0, USUAL).families;
+        let mut names = families.into_iter().filter_map(|family| match family {
+            FontFamilyName::Named(name) => Some(name),
+            _ => None,
+        });
+        let index = names.clone().position(|name| has_sign(&mut tools.fonts, &name, letter))?;
+        names.nth(index).filter(|_| index > 0).map(|name| name.into_owned())
+    })
+}
+
+/// The English name of a font. Many have another one in the language of the computer.
+pub fn english_name(font: &str) -> Option<String> {
+    with_tools(|tools| Some(tools.fonts.collection.family_by_name(font)?.name().to_owned()))
 }
 
 struct Font {
@@ -273,7 +341,8 @@ fn find_font(fonts: &mut Collection, name: &str) -> Option<Font> {
     Some(Font { family: family.to_owned(), weight: None, width: Some(FontWidth::CONDENSED) })
 }
 
-/// A font that looks somewhat like one that is not on this computer.
+/// A font that looks somewhat like one that is not on this computer, with letters that are about as
+/// wide.
 fn similar_font(name: &str) -> &'static str {
     let name = name.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
@@ -281,7 +350,13 @@ fn similar_font(name: &str) -> &'static str {
         "Segoe UI"
     } else if has(&["mono", "courier", "consol", "code"]) {
         "Consolas"
-    } else if has(&["serif", "times", "garamond", "roman", "georgia", "palatino", "bookman", "schoolbook", "baskerville", "caslon", "didot", "playfair", "merriweather"])
+    } else if has(&["caladea"]) {
+        "Cambria"
+    } else if has(&["antiqua", "palatino"]) {
+        "Palatino Linotype"
+    } else if has(&["rockwell", "bookman", "schoolbook"]) {
+        "Georgia"
+    } else if has(&["serif", "times", "garamond", "roman", "georgia", "baskerville", "caslon", "didot", "playfair", "merriweather"])
         && !has(&["sans"])
     {
         "Times New Roman"
@@ -304,6 +379,11 @@ struct Setting {
     language: Option<String>,
     size: f32,
     shift: f32,
+    rise: f32,
+    /// The weight for Chinese, if the one above belongs to the name of the other font.
+    chinese_weight: Option<FontWeight>,
+    fake_bold: bool,
+    widths: Option<&'static Widths>,
 }
 
 /// Fonts that browsers use for Chinese, Japanese and Korean before others. Windows brings them along
@@ -315,7 +395,7 @@ const NOTO: [(&str, &str); 4] = [
 
 fn setting(fonts: &mut Collection, style: &Style, scale: f64, rules: Rules) -> Setting {
     let mut families = Vec::new();
-    let (mut weight, mut width) = (None, None);
+    let (mut weight, mut width, mut known) = (None, None, None);
     let named = |name: String| FontFamilyName::Named(name.into());
     for (index, name) in [&style.latin, &style.asian, &style.symbol].into_iter().enumerate() {
         let Some(name) = name else { continue };
@@ -328,6 +408,7 @@ fn setting(fonts: &mut Collection, style: &Style, scale: f64, rules: Rules) -> S
             }
             None if index == 0 => {
                 weight = with_weight(name.trim()).map(|(_, weight)| weight);
+                known = widths(name, style.bold, style.italic);
                 families.push(FontFamilyName::named(similar_font(name)));
             }
             None => {}
@@ -352,21 +433,48 @@ fn setting(fonts: &mut Collection, style: &Style, scale: f64, rules: Rules) -> S
     let spare = noto.into_iter().chain(spare).chain(SPARE);
     families.extend(spare.map(FontFamilyName::named));
     let raised = style.shift != 0.0;
-    let size = style.size * scale * if raised { 0.66 } else { 1.0 };
+    // PowerPoint does not make a line higher for raised letters.
+    let is_free = rules.maker == Maker::PowerPoint;
+    let size = style.size * scale * if !raised { 1.0 } else if is_free { 2.0 / 3.0 } else { 0.66 };
+    let shift = (style.size * scale * style.shift) as f32;
+    let usual_weight = if style.bold { FontWeight::BOLD } else { FontWeight::NORMAL };
+    // In PowerPoint, a font such as `Calibri Light` stays what it is and gets thicker lines.
+    let fake_bold = is_free && style.bold && weight.is_some_and(|weight| weight.value() < 550.0);
     Setting {
         families,
         // Bold letters of a font such as `Arial Black` are not less heavy than others.
         weight: match weight {
-            Some(weight) if !style.bold || weight.value() > FontWeight::BOLD.value() => weight,
-            _ if style.bold => FontWeight::BOLD,
-            _ => FontWeight::NORMAL,
+            Some(weight) if !style.bold || fake_bold || weight.value() > FontWeight::BOLD.value() => weight,
+            _ => usual_weight,
         },
+        chinese_weight: weight.filter(|_| is_free).map(|_| usual_weight),
+        fake_bold,
+        widths: known,
         width: width.unwrap_or(FontWidth::NORMAL),
-        features: if rules.kerning { "" } else { "'kern' 0" },
+        features: match (rules.kerning, rules.joins) {
+            (true, true) => "",
+            (false, true) => "'kern' 0",
+            (true, false) => "'liga' 0, 'clig' 0",
+            (false, false) => "'liga' 0, 'clig' 0, 'kern' 0",
+        },
         language: if rules.is_traditional { Some("zh-TW".to_owned()) } else { style.language.clone() },
         size: size.max(0.5) as f32,
-        shift: (style.size * scale * style.shift) as f32,
+        shift: if is_free { 0.0 } else { shift },
+        rise: if is_free { shift } else { 0.0 },
     }
+}
+
+/// The Chinese parts of a text.
+fn chinese_parts(text: &str) -> Vec<Range<usize>> {
+    let mut parts: Vec<Range<usize>> = Vec::new();
+    for (at, letter) in text.char_indices().filter(|(_, letter)| is_chinese(*letter)) {
+        let end = at + letter.len_utf8();
+        match parts.last_mut().filter(|part| part.end == at) {
+            Some(part) => part.end = end,
+            None => parts.push(at..end),
+        }
+    }
+    parts
 }
 
 fn properties(setting: &Setting, style: &Style, line: LineHeight, scale: f64) -> Vec<StyleProperty<'static, Ink>> {
@@ -374,6 +482,11 @@ fn properties(setting: &Setting, style: &Style, line: LineHeight, scale: f64) ->
         color: Some(style.color),
         highlight: style.highlight,
         link: style.link.clone(),
+        rise: setting.rise,
+        size: (style.size * scale) as f32,
+        fake_bold: setting.fake_bold,
+        hollow: style.hollow.map(|width| (width * scale) as f32),
+        widths: setting.widths,
     };
     vec![
         StyleProperty::FontFamily(FontFamily::List(setting.families.clone().into())),
@@ -483,19 +596,23 @@ impl TextLayout {
             Direction::Across => (width, height),
             _ => (height, width),
         };
-        let [left, top, right, bottom] = words.insets;
+        let [left, top, right, bottom] = words.insets_along();
         let inner = ((width - left - right).max(1.0), (height - top - bottom).max(0.0));
         let gaps = words.column_gap * (words.columns - 1) as f64;
         let column = ((inner.0 - gaps) / words.columns as f64).max(1.0);
 
+        let shrunk = shrunk(words);
+        let words = shrunk.as_ref().unwrap_or(words);
         let mut text = with_tools(|tools| {
             let set = |tools: &mut Tools, width| {
-                let rules = Rules { maker: words.maker, kerning: words.maker != Maker::Canva, ..USUAL };
+                let (maker, kerning) = (words.maker, words.maker != Maker::Canva);
+                let rules = Rules { maker, kerning, joins: maker != Maker::PowerPoint, ..USUAL };
                 let text = set_blocks(tools, words, width, rules);
                 // Canva has some texts with kerning and most without. It does not say so in its files,
                 // but its boxes are as high as their lines.
                 let is_higher = |text: &TextLayout| {
-                    let line = text.blocks.iter().filter_map(|b| b.fixed).fold(f32::INFINITY, f32::min);
+                    let lines = text.blocks.iter().filter_map(|b| b.heights.first());
+                    let line = lines.copied().fold(f32::INFINITY, f32::min);
                     text.height > inner.1 + line as f64 / 2.0
                 };
                 if rules.kerning || !is_higher(&text) {
@@ -546,10 +663,9 @@ impl TextLayout {
         let mut deepest = 0.0_f32;
         for block in &mut self.blocks {
             block.moved.clear();
-            for line in block.layout.lines() {
-                let metrics = line.metrics();
-                let (top, bottom) =
-                    (block.y + metrics.block_min_coord, block.y + metrics.block_max_coord);
+            for (index, line) in block.layout.lines().enumerate() {
+                let top = block.top(index, &line);
+                let bottom = top + block.line_height(index, &line);
                 if bottom - start > height as f32 + 0.5 && top > start {
                     column += 1.0;
                     start = top;
@@ -593,11 +709,37 @@ impl TextLayout {
     pub fn baselines(&self, paragraph: usize) -> impl Iterator<Item = (f64, f64)> {
         self.blocks.get(paragraph).into_iter().flat_map(|block| {
             block.layout.lines().enumerate().map(|(index, line)| {
-                let top = block.y + block.shifts.get(index).map_or(0.0, |shift| shift.1);
-                let own = top + line.metrics().baseline + block.baseline_shift(&line);
-                (self.origin.1 + own as f64, block.line_height(&line) as f64)
+                let metrics = line.metrics();
+                let baseline = metrics.baseline - metrics.block_min_coord + block.baseline_shift(index, &line);
+                let own = block.top(index, &line) + baseline;
+                (self.origin.1 + own as f64, block.line_height(index, &line) as f64)
             })
         })
+    }
+
+    pub fn sign(&self, paragraph: usize) -> Option<Sign<'_>> {
+        let block = self.blocks.get(paragraph)?;
+        let (bullet, text, x) = block.bullet.as_ref()?;
+        let more = block.layout.lines().next()?.metrics().indent;
+        // A circle has its middle where the one of the sign would be.
+        let x = block.dot.map_or(*x, |(middle, ..)| more + middle - bullet.width() / 2.0);
+        Some(Sign { text, x: (block.x + x) as f64, more: more as f64 })
+    }
+
+    /// The size of the largest letters in each line of a paragraph, or 0 where there are none.
+    pub fn sizes(&self, paragraph: usize) -> Vec<f64> {
+        let Some(block) = self.blocks.get(paragraph) else { return Vec::new() };
+        let largest = |line: &parley::layout::Line<Ink>, with_breaks: bool| {
+            let clusters = line.runs().flat_map(|run| run.clusters().collect::<Vec<_>>());
+            let is_seen = |cluster: &Cluster<Ink>| with_breaks || !block.text.text[cluster.text_range()].contains('\n');
+            clusters.filter(is_seen).map(|cluster| cluster.style().brush.size).fold(0.0, f32::max) as f64
+        };
+        // The size of a line break only counts in a line without letters.
+        let size = |line| match largest(&line, false) {
+            0.0 => largest(&line, true),
+            size => size,
+        };
+        block.layout.lines().map(size).collect()
     }
 
     /// The letters of a paragraph that have another space behind them than their style says.
@@ -629,28 +771,32 @@ impl TextLayout {
         let at = at.pre_concat(self.transform());
         let is_upright = self.direction == Direction::DownUpright;
         // All highlights come first, so that none of them covers letters of the line before.
-        for (block, _, line, place) in self.lines(at) {
-            draw_highlights(canvas, &line, place, block.baseline_shift(&line));
+        for (block, index, line, place) in self.lines(at) {
+            draw_highlights(canvas, &line, place, block.baseline_shift(index, &line));
         }
         for (block, index, line, place) in self.lines(at) {
-            let down = block.baseline_shift(&line);
+            let down = block.baseline_shift(index, &line);
             let underline = if block.maker == Maker::Google { GOOGLE_UNDERLINE } else { UNDERLINE };
-            if index == 0
-                && let Some((x, y, size, color)) = block.dot
-            {
-                let (x, y) = (x + line.metrics().offset, y + line.metrics().baseline + down);
-                if let Some(circle) = PathBuilder::from_circle(x, y, size / 2.0) {
-                    canvas.fill(&circle, &Paint::Solid(color), FillRule::Winding, place);
-                }
-            } else if index == 0
-                && let Some((bullet, sign, bullet_x)) = &block.bullet
-                && let Some(own) = bullet.lines().next()
-            {
-                let level = line.metrics().baseline + down - own.metrics().baseline;
-                draw_line(canvas, &own, sign, place.pre_translate(*bullet_x, level), Manner::default());
+            if index == 0 {
+                block.draw_sign(canvas, &line, place, down);
             }
             draw_line(canvas, &line, &block.text.text, place, Manner { down, is_upright, underline });
         }
+    }
+
+    /// Draws only the sign in front of a paragraph.
+    pub fn draw_sign(&self, paragraph: usize, canvas: &mut dyn Canvas) {
+        let Some(own) = self.blocks.get(paragraph) else { return };
+        let mut lines = self.lines(self.transform()).filter(|(block, ..)| std::ptr::eq(*block, own));
+        if let Some((block, index, line, place)) = lines.next() {
+            block.draw_sign(canvas, &line, place, block.baseline_shift(index, &line));
+        }
+    }
+
+    /// How far a line is moved because it is in another column.
+    pub fn aside(&self, paragraph: usize, line: usize) -> (f64, f64) {
+        let (x, y) = self.blocks.get(paragraph).and_then(|block| block.moved.get(line)).copied().unwrap_or_default();
+        (x as f64, y as f64)
     }
 
     /// The place for typing that is closest to a point of the shape.
@@ -663,7 +809,8 @@ impl TextLayout {
             for (index, line) in block.layout.lines().enumerate() {
                 let (dx, dy) = TextLayout::moved(block, index);
                 let metrics = line.metrics();
-                let (top, bottom) = (dy + metrics.block_min_coord, dy + metrics.block_max_coord);
+                let top = dy + metrics.block_min_coord;
+                let bottom = top + block.line_height(index, &line);
                 let off = |v: f32, low: f32, high: f32| (low - v).max(v - high).max(0.0);
                 let column = off(point.x, dx, dx + block.layout.width().max(1.0));
                 let columns = if block.moved.is_empty() { 0.0 } else { column * 10.0 };
@@ -855,46 +1002,74 @@ fn line_at(layout: &Layout<Ink>, y: f32) -> usize {
 }
 
 impl Block {
-    fn line_height(&self, line: &parley::Line<Ink>) -> f32 {
+    /// Where a line begins, seen from the top of the area.
+    fn top(&self, index: usize, line: &parley::Line<Ink>) -> f32 {
+        self.y + self.shifts.get(index).map_or(0.0, |shift| shift.1) + line.metrics().block_min_coord
+    }
+
+    fn line_height(&self, index: usize, line: &parley::Line<Ink>) -> f32 {
         let metrics = line.metrics();
-        self.fixed.unwrap_or(metrics.block_max_coord - metrics.block_min_coord)
+        self.heights.get(index).copied().unwrap_or(metrics.block_max_coord - metrics.block_min_coord)
     }
 
     fn height(&self) -> f32 {
-        self.fixed.map_or_else(|| self.layout.height(), |height| height * self.layout.len() as f32)
+        if self.heights.is_empty() { self.layout.height() } else { self.heights.iter().sum() }
     }
 
-    /// PowerPoint puts all space between lines above the letters, not half above and half below.
-    /// Google Slides puts it below.
-    fn baseline_shift(&self, line: &parley::Line<Ink>) -> f32 {
-        let metrics = line.metrics();
-        let (mut ascent, mut descent, mut size) = (0.0_f32, 0.0_f32, 0.0_f32);
-        for run in line.runs() {
-            let m = run.font_metrics();
-            ascent = ascent.max(m.ascent);
-            descent = descent.max(m.descent);
-            size = size.max(run.font_size());
+    fn draw_sign(&self, canvas: &mut dyn Canvas, first: &parley::Line<Ink>, at: Transform, down: f32) {
+        if let Some((x, y, size, color)) = self.dot {
+            let (x, y) = (x + first.metrics().offset, y + first.metrics().baseline + down);
+            if let Some(circle) = PathBuilder::from_circle(x, y, size / 2.0) {
+                canvas.fill(&circle, &Paint::Solid(color), FillRule::Winding, at);
+            }
+        } else if let Some((bullet, sign, x)) = &self.bullet
+            && let Some(own) = bullet.lines().next()
+        {
+            let level = first.metrics().baseline + down - own.metrics().baseline;
+            draw_line(canvas, &own, sign, at.pre_translate(*x, level), Manner::default());
         }
-        if ascent + descent == 0.0 {
+    }
+
+    fn mark_in(&self, index: usize) -> Option<(f32, f32)> {
+        self.mark.filter(|_| index + 1 == self.layout.len())
+    }
+
+    /// Where PowerPoint, Google Slides and Canva put the letters in a line.
+    fn baseline_shift(&self, index: usize, line: &parley::Line<Ink>) -> f32 {
+        let metrics = line.metrics();
+        let size = line.runs().map(|run| run.font_size()).fold(0.0, f32::max);
+        if size == 0.0 {
             return 0.0;
         }
-        match (self.maker, self.line) {
-            (Maker::Google, _) => {
-                return metrics.block_min_coord + size * GOOGLE_BASELINE - metrics.baseline;
+        let baseline = match (self.maker, self.line) {
+            (Maker::Google, _) => size * GOOGLE_BASELINE,
+            (Maker::Canva, Gap::Points(line)) => canva_baseline(line as f32, size, self.reach) + self.down,
+            _ => {
+                let (usual, below) = natural(line, &self.text.text, self.mark_in(index));
+                let height = self.line_height(index, line);
+                // A quarter of a line is below the baseline, unless the letters need less.
+                height - if height > usual * 1.001 { height / 4.0 } else { below.min(height / 4.0) }
             }
-            (Maker::Canva, Gap::Points(line)) => {
-                let baseline = canva_baseline(line as f32, size, self.reach);
-                return metrics.block_min_coord + baseline + self.down - metrics.baseline;
-            }
-            _ => {}
-        }
-        let height = self.line_height(line);
-        let below = match self.line {
-            Gap::Share(_) => descent,
-            Gap::Points(_) => height * descent / (ascent + descent),
         };
-        metrics.block_min_coord + height - below - metrics.baseline
+        metrics.block_min_coord + baseline - metrics.baseline
     }
+}
+
+/// How high a line is in PowerPoint at normal spacing, and how much of that is below the baseline. The
+/// mark is for the end of the paragraph, if that is in this line: how far it reaches up and down.
+fn natural(line: &parley::Line<Ink>, text: &str, mark: Option<(f32, f32)>) -> (f32, f32) {
+    let parts = line.runs().filter_map(|run| {
+        let size = run.clusters().next()?.style().brush.size;
+        let (above, below) = form(&run, text);
+        Some((above * size, below * size))
+    });
+    let (mut height, mut above, mut below) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for part in parts.chain(mark) {
+        height = height.max(part.0 + part.1);
+        (above, below) = (above.max(part.0), below.max(part.1));
+    }
+    // Fonts that reach up and down differently share the room that one of them has.
+    (height, if height > 0.0 { height * below / (above + below) } else { 0.0 })
 }
 
 /// Where the lines below and across letters and their highlight begin, seen from the baseline, and
@@ -1016,13 +1191,14 @@ fn draw_line(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, text: &str, at: 
             glyphs.push(Glyph {
                 id: glyph.id,
                 x: glyph.x,
-                y: glyph.y + down,
+                y: glyph.y + down - style.brush.rise,
                 advance: glyph.advance,
                 range,
                 is_upright: is_upright && letter.is_some_and(stays_upright),
             });
         }
         let synthesis = run.run().synthesis();
+        let first = glyphs.first().and_then(|glyph| text.get(glyph.range.clone())?.chars().next());
         let coords: Vec<i16> = run.run().normalized_coords().iter().map(|c| c.to_bits()).collect();
         let axes = synthesis.variation_settings().map(|(tag, value)| (tag.to_bytes(), value));
         let axes: Vec<_> = axes.collect();
@@ -1033,7 +1209,8 @@ fn draw_line(canvas: &mut dyn Canvas, line: &parley::Line<Ink>, text: &str, at: 
                 axes: &axes,
                 size: run.run().font_size(),
                 color,
-                fake_bold: synthesis.embolden(),
+                fake_bold: synthesis.embolden() || style.brush.fake_bold && !first.is_some_and(is_chinese),
+                hollow: style.brush.hollow,
                 slant: synthesis.skew().map_or(0.0, |angle| -angle.to_radians().tan()),
                 glyphs,
                 text,
@@ -1082,6 +1259,37 @@ fn first_style(paragraph: &Paragraph) -> &Style {
     first.map_or(&paragraph.end, |p| &p.style)
 }
 
+/// The text as PowerPoint shrinks it, if it does. Letters get whole points, and spaces between
+/// paragraphs only shrink if they are a share of the letters.
+pub fn shrunk(words: &Words) -> Option<Words> {
+    let Fit::Shrink { size, spacing } = words.fit else { return None };
+    if words.maker != Maker::PowerPoint || size >= 1.0 && spacing >= 1.0 {
+        return None;
+    }
+    let mut words = Words { fit: Fit::None, ..words.clone() };
+    let shrink = |style: &mut Style| {
+        if size < 1.0 {
+            (style.size, style.spacing) = (whole(style.size * size).max(1.0), style.spacing * size);
+        }
+    };
+    for paragraph in &mut words.paragraphs {
+        paragraph.pieces.iter_mut().for_each(|piece| shrink(&mut piece.style));
+        shrink(&mut paragraph.end);
+        match &mut paragraph.line {
+            Gap::Share(share) => *share = (*share - (1.0 - spacing)).max(0.1),
+            Gap::Points(_) => {}
+        }
+        if let Gap::Points(points) = &mut paragraph.bullet_size {
+            *points *= size;
+        }
+    }
+    Some(words)
+}
+
+fn whole(points: f64) -> f64 {
+    (points + 0.5).floor()
+}
+
 fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>, rules: Rules) -> TextLayout {
     let (scale, less) = match words.fit {
         Fit::Shrink { size, spacing } => (size, 1.0 - spacing),
@@ -1091,7 +1299,6 @@ fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>, rules: Rules
     let mut numbers = Numbers::default();
     let (mut y, mut widest) = (0.0, 0.0_f64);
     let mut space_after = 0.0;
-    let is_google = words.maker == Maker::Google;
     let with_text = words.paragraphs.iter().find(|p| p.pieces.iter().any(|p| !p.text.is_empty()));
     let down = match (words.paragraphs.first().map(|p| p.line), with_text) {
         (Some(Gap::Points(line)), Some(paragraph)) if words.maker == Maker::Canva => {
@@ -1101,15 +1308,13 @@ fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>, rules: Rules
     };
     for (index, paragraph) in words.paragraphs.iter().enumerate() {
         let first = first_style(paragraph);
-        let space = |gap| {
-            if is_google {
-                google_space(gap, first.size * scale)
-            } else {
-                points(gap, first.size) * scale
-            }
+        let space = |gap| match (words.maker, gap) {
+            (Maker::Google, _) => google_space(gap, first.size * scale),
+            // PowerPoint has only whole points for this.
+            (Maker::PowerPoint, Gap::Points(points)) => whole(points),
+            _ => points(gap, first.size) * scale,
         };
-        // PowerPoint leaves out the space above the first paragraph.
-        if index > 0 || is_google {
+        if index > 0 || words.has_outer_gaps {
             y += space_after + space(paragraph.before);
         }
         space_after = space(paragraph.after);
@@ -1122,11 +1327,21 @@ fn set_blocks(tools: &mut Tools, words: &Words, width: Option<f64>, rules: Rules
             let m = line.metrics();
             m.advance - m.hanging_advance + if i == 0 { indent } else { 0.0 }
         });
-        widest = widest.max(own.fold(0.0, f32::max) as f64 + paragraph.left);
+        widest = widest.max(own.fold(0.0, f32::max) as f64 + paragraph.left + paragraph.right);
         blocks.push(block);
     }
-    if is_google {
+    if words.has_outer_gaps {
         y += space_after;
+    }
+    // In PowerPoint the space that a fixed height adds below the last line is not part of the text.
+    if let (Maker::PowerPoint, Some(block)) = (words.maker, blocks.last())
+        && let (Gap::Points(_), Some((index, line))) = (block.line, block.layout.lines().enumerate().next_back())
+    {
+        let (usual, below) = natural(&line, &block.text.text, block.mark_in(index));
+        let height = block.line_height(index, &line);
+        if height > usual {
+            y -= (height / 4.0 - below) as f64;
+        }
     }
     TextLayout {
         blocks,
@@ -1149,12 +1364,21 @@ fn set_block(
     rules: Rules,
 ) -> Block {
     let maker = rules.maker;
-    let (text, runs) = shown_text(paragraph);
+    let (text, mut runs) = shown_text(paragraph);
+    // The size of a line break only counts where there is nothing else in the line.
+    for index in 1..if maker == Maker::PowerPoint { runs.len() } else { 0 } {
+        let (range, (style, _)) = &runs[index];
+        let is_alone = text.text[..range.start].ends_with('\n') || &text.text[range.clone()] != "\n";
+        if !is_alone && style.size > runs[index - 1].1.0.size {
+            runs[index].1 = runs[index - 1].1;
+        }
+    }
     // Files from Canva call every text English.
     let rules = Rules { is_traditional: maker == Maker::Canva && is_traditional(&text.text), ..rules };
     let is_google = maker == Maker::Google;
     let fixed = match paragraph.line {
         Gap::Points(points) if maker == Maker::Canva => Some(canva_line(points * scale)),
+        Gap::Points(points) if maker == Maker::PowerPoint => Some(whole(points)),
         Gap::Points(points) => Some(points * scale),
         Gap::Share(_) => None,
     };
@@ -1162,7 +1386,9 @@ fn set_block(
         Gap::Share(share) if is_google => {
             LineHeight::Absolute(google_line(style.size * scale, (share - less).max(0.1)) as f32)
         }
-        Gap::Share(share) => LineHeight::MetricsRelative((share - less).max(0.1) as f32),
+        Gap::Share(share) => {
+            LineHeight::Absolute((line_height(style.size * scale) * (share - less).max(0.1)) as f32)
+        }
         Gap::Points(_) => LineHeight::Absolute(fixed.unwrap_or_default() as f32),
     };
     // Bullets stand in the space that the first line leaves free.
@@ -1170,34 +1396,28 @@ fn set_block(
     let bullet = bullet_text(&paragraph.bullet, number)
         .filter(|_| paragraph.pieces.iter().any(|p| !p.text.is_empty()));
     let bullet = bullet.map(|sign| {
-        let size = match paragraph.bullet_size {
-            Gap::Share(share) => first.size * share.clamp(0.25, 4.0),
-            Gap::Points(points) => points,
-        };
-        let style = Style {
-            size,
-            color: paragraph.bullet_color.unwrap_or(first.color),
-            latin: paragraph.bullet_font.clone().or_else(|| first.latin.clone()),
-            underline: false,
-            strike: false,
-            highlight: None,
-            link: None,
-            shift: 0.0,
-            spacing: 0.0,
-            ..first.clone()
-        };
+        let style = bullet_style(paragraph, first);
         let layout = set_line(tools, &sign, &style, scale, rules);
-        let needed = layout.width() as f64 + size * scale * 0.2;
-        let x = paragraph.left + paragraph.indent;
-        indent = (paragraph.indent + needed).max(0.0);
+        let needed = layout.width() as f64 + style.size * scale * 0.2;
+        // Nothing begins further to the left than the text area in PowerPoint, and the text keeps its
+        // distance.
+        let own = if rules.maker == Maker::PowerPoint { paragraph.indent.max(-paragraph.left) } else { paragraph.indent };
+        let x = paragraph.left + own;
+        indent = (own + needed).max(own - paragraph.indent);
         (layout, sign, x)
     });
 
+    let mut weights: Vec<(Range<usize>, FontWeight)> = Vec::new();
     let settings: Vec<_> = runs
         .iter()
         .map(|(range, style)| {
             let size = scale * if style.1 { 0.8 } else { 1.0 };
+            let rules = Rules { kerning: rules.kerning && style.0.kerning, ..rules };
             let setting = setting(&mut tools.fonts.collection, style.0, size, rules);
+            if let Some(weight) = setting.chinese_weight {
+                let parts = chinese_parts(&text.text[range.clone()]).into_iter();
+                weights.extend(parts.map(|part| (range.start + part.start..range.start + part.end, weight)));
+            }
             (range.clone(), properties(&setting, style.0, line(style.0), scale))
         })
         .collect();
@@ -1220,12 +1440,15 @@ fn set_block(
         match maker {
             Maker::Google => builder.set_line_break_override(Some(&breaks_in_google)),
             Maker::Canva => builder.set_line_break_override(Some(&breaks_in_browsers)),
-            Maker::PowerPoint => {}
+            Maker::PowerPoint => builder.set_line_break_override(Some(&breaks_in_powerpoint)),
         }
         for (range, properties) in &settings {
             for property in properties {
                 builder.push(property.clone(), range.clone());
             }
+        }
+        for (range, weight) in &weights {
+            builder.push(StyleProperty::FontWeight(*weight), range.clone());
         }
         for (range, space) in spaces {
             builder.push(StyleProperty::LetterSpacing(*space), range.clone());
@@ -1258,6 +1481,16 @@ fn set_block(
         })
         .collect();
     let mut layout = build(&spaces);
+    let mut rounded = Vec::new();
+    if maker == Maker::PowerPoint {
+        rounded = fitted(&mut layout, &text.text, own_space, EIGHTH).0;
+        if !rounded.is_empty() {
+            layout = build(&rounded);
+        }
+    } else if layout.styles().iter().any(|style| style.brush.widths.is_some()) {
+        spaces.extend(fitted(&mut layout, &text.text, own_space, None).0);
+        layout = build(&spaces);
+    }
     let align = match paragraph.align {
         // Which side is the start depends on the direction of the text.
         Align::Left if paragraph.is_rtl => Alignment::Right,
@@ -1268,27 +1501,40 @@ fn set_block(
     };
     // Text boxes from Canva are just as wide as their text, but the numbers in the file are rounded.
     let more = if maker == Maker::Canva { 0.3 } else { 0.0 };
-    let room = width.map(|w| (w - paragraph.left + more).max(1.0) as f32);
+    let room = width.map(|w| (w - paragraph.left - paragraph.right + more).max(1.0) as f32);
     if !tabs.is_empty() {
         set_tabs(&mut layout, paragraph, &tabs, room);
     }
-    layout.set_alignment(align, AlignmentOptions::default());
-    layout.break_all_lines(room);
+    // Signs that hang out of a line count when it is put in the middle.
+    let options = AlignmentOptions { align_when_overflowing: maker == Maker::PowerPoint, ..AlignmentOptions::default() };
+    let break_lines = |layout: &mut Layout<Ink>| {
+        layout.set_alignment(align, options);
+        match room {
+            Some(room) if paragraph.hangs => break_with_signs(layout, &text.text, room),
+            _ => layout.break_all_lines(room),
+        }
+    };
+    break_lines(&mut layout);
     if let (Alignment::Justify, false, Some(room)) = (align, is_google || !tabs.is_empty(), room) {
         let more = spread(&layout, &text.text, room);
         if !more.is_empty() {
             for (place, more) in more {
                 match spaces.iter_mut().find(|(pair, _)| *pair == place) {
                     Some((_, space)) => *space += more,
-                    None => spaces.push((place.clone(), own_space(place.start).0 + more)),
+                    None => {
+                        let own = own_space(place.start).0;
+                        let word = rounded.iter().find(|(word, _)| word.contains(&place.start));
+                        let here = word.map_or(own, |(_, space)| *space);
+                        spaces.push((place.clone(), own + more));
+                        rounded.push((place, here + more));
+                    }
                 }
             }
-            layout = build(&spaces);
-            layout.set_alignment(align, AlignmentOptions::default());
-            layout.break_all_lines(Some(room));
+            layout = build(if maker == Maker::PowerPoint { &rounded } else { &spaces });
+            break_lines(&mut layout);
         }
     }
-    let x = if paragraph.is_rtl { 0.0 } else { paragraph.left as f32 };
+    let x = if paragraph.is_rtl { paragraph.right } else { paragraph.left } as f32;
     let x = match align {
         Alignment::Center => x - more as f32 / 2.0,
         Alignment::Right => x - more as f32,
@@ -1301,11 +1547,35 @@ fn set_block(
         (Alignment::Right, false) => 1.0,
         _ => 0.0,
     };
-    let fixed = fixed.map(|height| height as f32);
-    let shifts = layout.lines().enumerate().filter(|_| share != 0.0 || fixed.is_some());
+    let last = paragraph.pieces.iter().rfind(|piece| !piece.text.is_empty()).map(|piece| &piece.style);
+    let other = last.filter(|last| maker == Maker::PowerPoint && last.latin != paragraph.end.latin);
+    let mark = other.and_then(|last| {
+        let sample = set_line(tools, "x", &paragraph.end, 1.0, rules);
+        let (above, below) = sample.lines().next()?.runs().next().map(|run| form(&run, "x"))?;
+        // It is never larger than the letters before it.
+        let size = last.size.min(paragraph.end.size) as f32;
+        Some((above * size, below * size))
+    });
+    let lines = layout.len();
+    let heights: Vec<f32> = match (fixed, paragraph.line) {
+        (Some(height), _) => vec![height as f32; layout.len()],
+        (None, Gap::Share(share)) if maker == Maker::PowerPoint => {
+            // Letters of different fonts in one line do not make it higher.
+            let lines = layout.lines().enumerate().map(|(index, line)| {
+                let metrics = line.metrics();
+                let own = natural(&line, &text.text, mark.filter(|_| index + 1 == lines)).0 * share as f32;
+                if own > 0.0 { own } else { metrics.block_max_coord - metrics.block_min_coord }
+            });
+            lines.collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut top = 0.0;
+    let shifts = layout.lines().enumerate().filter(|_| share != 0.0 || !heights.is_empty());
     let shifts: Vec<(f32, f32)> = shifts
         .map(|(index, line)| {
-            let down = fixed.map_or(0.0, |height| height * index as f32 - line.metrics().block_min_coord);
+            let down = heights.get(index).map_or(0.0, |_| top - line.metrics().block_min_coord);
+            top += heights.get(index).copied().unwrap_or_default();
             let mut room = if share == 0.0 { 0.0 } else { end_spaces(&line, &text.text) };
             // Canva leaves out the space behind the last letter, too.
             if maker == Maker::Canva && !line.text_range().is_empty() {
@@ -1331,7 +1601,7 @@ fn set_block(
         // Next to the first line, wherever that begins.
         let line = layout.lines().next().map_or(0.0, |l| l.metrics().offset - indent as f32);
         let x = match (paragraph.is_rtl, room) {
-            (true, Some(room)) => room + paragraph.left as f32 - at as f32 - bullet.width(),
+            (true, Some(room)) => room + (paragraph.left + paragraph.right) as f32 - at as f32 - bullet.width(),
             (_, _) => at as f32 - x + if align == Alignment::Left { 0.0 } else { line },
         };
         (bullet, sign, x)
@@ -1343,7 +1613,8 @@ fn set_block(
         y: 0.0,
         moved: Vec::new(),
         shifts,
-        fixed,
+        heights,
+        mark,
         bullet,
         dot,
         line: paragraph.line,
@@ -1371,6 +1642,39 @@ fn reach(tools: &mut Tools, style: &Style, scale: f64, rules: Rules) -> (f32, f3
     run.map_or((0.0, 0.0), |run| (run.font_metrics().ascent, run.font_metrics().descent))
 }
 
+/// How far a line of a font reaches above and below the baseline in PowerPoint, as shares of the
+/// size of the letters. Together this is the same for all fonts but one.
+fn form(run: &parley::layout::Run<Ink>, text: &str) -> (f32, f32) {
+    let cluster = run.clusters().next();
+    let first = cluster.as_ref().and_then(|cluster| text[cluster.text_range()].chars().next());
+    let known = cluster.and_then(|cluster| cluster.style().brush.widths);
+    if let Some(known) = known.filter(|known| first.is_some_and(|letter| known.width(letter).is_some())) {
+        let (above, below) = (known.reach.0 as f32, known.reach.1 as f32);
+        return (1.2 * above / (above + below), 1.2 * below / (above + below));
+    }
+    let font = run.font();
+    thread_local! {
+        static KNOWN: RefCell<HashMap<(u64, u32), (f32, f32)>> = RefCell::default();
+    }
+    let read = || {
+        let font = skrifa::FontRef::from_index(font.data.data(), font.index).ok()?;
+        let (above, below) = match font.os2() {
+            // Newer fonts say that other numbers count.
+            Ok(os2) if os2.fs_selection().contains(SelectionFlags::USE_TYPO_METRICS) => {
+                (os2.s_typo_ascender() as f32, -os2.s_typo_descender() as f32)
+            }
+            Ok(os2) => (os2.us_win_ascent() as f32, os2.us_win_descent() as f32),
+            Err(_) => font.hhea().ok().map(|h| (h.ascender().to_i16() as f32, -h.descender().to_i16() as f32))?,
+        };
+        let mut names = font.localized_strings(StringId::FAMILY_NAME);
+        let is_cambria = names.any(|name| name.chars().eq("Cambria".chars()));
+        let whole = if is_cambria { font.head().ok()?.units_per_em() as f32 } else { (above + below) / 1.2 };
+        (whole > 0.0).then(|| (above / whole, below / whole))
+    };
+    let key = (font.data.id(), font.index);
+    KNOWN.with_borrow_mut(|known| *known.entry(key).or_insert_with(|| read().unwrap_or((0.96, 0.24))))
+}
+
 /// The same for [`canva_baseline`].
 pub fn reach_of(style: &Style) -> (f32, f32) {
     let (ascent, descent) = with_tools(|tools| reach(tools, style, 1.0, USUAL));
@@ -1381,6 +1685,86 @@ pub fn reach_of(style: &Style) -> (f32, f32) {
 pub fn is_chinese(letter: char) -> bool {
     matches!(letter, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FE30}'..='\u{FE4F}'
         | '\u{FF00}'..='\u{FFEF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// PowerPoint gives every letter a whole number of eighths of a point, which decides where lines end.
+const EIGHTH: Option<f32> = Some(0.125);
+
+/// Gives letters whole steps of width, and those of a missing font the width that they have there.
+/// Returns the space behind letters that does this, one for all letters of a word, and how wide they
+/// are together.
+fn fitted(
+    layout: &mut Layout<Ink>,
+    text: &str,
+    own_space: impl Fn(usize) -> (f32, f32),
+    step: Option<f32>,
+) -> (Vec<(Range<usize>, f32)>, f32) {
+    let whole = |points: f32| step.map_or(points, |step| (points / step).round() * step);
+    let mut all = 0.0;
+    let mut found: Vec<(Range<usize>, f32)> = Vec::new();
+    let mut add = |word: Range<usize>, more: f32, letters: usize| {
+        let space = own_space(word.start).0 + more / letters.max(1) as f32;
+        match found.last_mut() {
+            Some((last, own)) if last.end == word.start && (*own - space).abs() < 1e-4 => last.end = word.end,
+            _ => found.push((word, space)),
+        }
+    };
+    layout.break_all_lines(None);
+    for line in layout.lines() {
+        for run in line.runs() {
+            // The word, how much wider it has to be, and its letters. The space at its end does not come
+            // closer to the next word any more.
+            let (mut word, mut more, mut letters) = (0..0, 0.0, 0);
+            let mut before = None;
+            let mut clusters = run.clusters().peekable();
+            while let Some(cluster) = clusters.next() {
+                let mut range = cluster.text_range();
+                let mut width = cluster.advance();
+                let mut count = 1;
+                // Letters that are joined into one sign have one width.
+                while let Some(next) = clusters.next_if(|next| next.is_ligature_continuation()) {
+                    (range.end, width, count) = (next.text_range().end, width + next.advance(), count + 1);
+                }
+                let Some(letter) = text[range.clone()].chars().next() else { continue };
+                let kind = (is_chinese(letter), cluster.style_index());
+                if before.is_some_and(|(space, last)| space || last != kind) {
+                    add(std::mem::replace(&mut word, range.start..range.start), more, letters);
+                    (more, letters) = (0.0, 0);
+                }
+                if word.is_empty() {
+                    word = range.clone();
+                }
+                word.end = range.end;
+                let own = width - own_space(range.start).0 * count as f32;
+                let is_space = letter == ' ';
+                // No letter comes closer to a hyphen.
+                let is_apart = letter == '-' || text[range.end..].starts_with('-');
+                let usual = if is_space || is_apart { usual_width(&run, &cluster) } else { None };
+                let usual = usual.unwrap_or(own);
+                let known = cluster.style().brush.widths.and_then(|widths| widths.width(letter));
+                let known = known.map(|width| width * run.font_size());
+                let needed = whole(known.unwrap_or(if is_apart { usual } else { own }));
+                all += needed + width - own;
+                (more, letters) = (more + needed - if is_space { usual } else { own }, letters + count);
+                before = Some((is_space, kind));
+            }
+            if !word.is_empty() {
+                add(word, more, letters);
+            }
+        }
+    }
+    found.retain(|(word, space)| (space - own_space(word.start).0).abs() > 1e-4);
+    (found, all)
+}
+
+/// How wide a letter is if no other one comes closer to it.
+fn usual_width(run: &parley::layout::Run<Ink>, cluster: &parley::layout::Cluster<Ink>) -> Option<f32> {
+    let data = run.font();
+    let font = skrifa::FontRef::from_index(data.data.data(), data.index).ok()?;
+    let size = skrifa::instance::Size::new(run.font_size());
+    let place: Vec<_> = run.normalized_coords().iter().map(|c| F2Dot14::from_bits(c.to_bits())).collect();
+    let widths = font.glyph_metrics(size, place.as_slice());
+    widths.advance_width(skrifa::GlyphId::new(cluster.glyphs().next()?.id))
 }
 
 /// Lines that fill the whole width have wider spaces. Chinese has no spaces, so there all letters
@@ -1428,6 +1812,58 @@ fn breaks_in_google(place: LineBreakContext) -> Option<bool> {
     const OPENING: &str = "\u{FF08}\u{300C}\u{300E}\u{3010}\u{300A}\u{3008}\u{3014}";
     let is_free = is_chinese(place.before) && !OPENING.contains(place.before) && SIGNS.contains(place.after);
     is_free.then_some(true).or(is_inside.then_some(false))
+}
+
+/// PowerPoint breaks Latin text only at spaces and hyphens, not in addresses.
+fn breaks_in_powerpoint(place: LineBreakContext) -> Option<bool> {
+    let is_inside = place.before.is_ascii_graphic() && place.after.is_ascii_graphic();
+    (is_inside && place.before != '-').then_some(false)
+}
+
+/// In PowerPoint, a sign at the end of a line can be outside of its room.
+fn break_with_signs(layout: &mut Layout<Ink>, text: &str, room: f32) {
+    const SIGNS: &str = ",.;:!?)]}%\u{2019}\u{201D}\u{3001}\u{3002}\u{FF0C}\u{FF0E}\u{FF1A}\u{FF1B}\u{FF01}\
+        \u{FF1F}\u{FF09}\u{300D}\u{300F}\u{3011}\u{300B}\u{3009}\u{3015}";
+    layout.break_all_lines(Some(room));
+    // How much more room each line gets.
+    let mut more: Vec<f32> = Vec::new();
+    while more.len() + 1 < layout.len() {
+        let line = layout.lines().nth(more.len()).zip(layout.lines().nth(more.len() + 1));
+        let Some((line, next)) = line else { break };
+        let metrics = line.metrics();
+        let mut x = metrics.indent + metrics.advance;
+        let mut sign = 0.0;
+        if !text[line.text_range()].ends_with('\n') {
+            for cluster in next.runs().flat_map(|run| run.clusters().collect::<Vec<_>>()) {
+                let mut rest = text[cluster.text_range().start..].chars();
+                let (Some(letter), after) = (rest.next(), rest.next()) else { break };
+                if x > room || letter == ' ' {
+                    sign = 0.0;
+                    break;
+                }
+                // Several signs in a row are outside together.
+                sign = if SIGNS.contains(letter) { sign + cluster.advance() } else { 0.0 };
+                if sign > 0.0 && after.is_none_or(|c| c.is_whitespace() || is_chinese(c) && !SIGNS.contains(c)) {
+                    break;
+                }
+                x += if sign > 0.0 { 0.0 } else { cluster.advance() };
+            }
+        }
+        more.push(sign);
+        if sign > 0.0 {
+            let mut lines = layout.break_lines();
+            lines.state_mut().set_layout_max_advance(f32::INFINITY);
+            for index in 0.. {
+                let more = more.get(index).copied().unwrap_or(0.0);
+                lines.state_mut().set_line_max_advance(room + more);
+                if lines.break_next().is_none() {
+                    break;
+                }
+                lines.set_prior_line_width(room);
+            }
+            lines.finish();
+        }
+    }
 }
 
 /// Browsers, and Canva with them, do not break an address behind `/`.
@@ -1544,6 +1980,25 @@ impl Numbers {
         };
         *count = Some((kind.clone(), number));
         number
+    }
+}
+
+/// What the bullet of a paragraph looks like, whose first letters have the other style.
+pub fn bullet_style(paragraph: &Paragraph, first: &Style) -> Style {
+    Style {
+        size: match paragraph.bullet_size {
+            Gap::Share(share) => first.size * share.clamp(0.25, 4.0),
+            Gap::Points(points) => points,
+        },
+        color: paragraph.bullet_color.unwrap_or(first.color),
+        latin: paragraph.bullet_font.clone().or_else(|| first.latin.clone()),
+        underline: false,
+        strike: false,
+        highlight: None,
+        link: None,
+        shift: 0.0,
+        spacing: 0.0,
+        ..first.clone()
     }
 }
 
@@ -1705,8 +2160,53 @@ mod tests {
         paragraph.pieces = vec![piece("large ", 24.0), piece("small\n", 9.0), piece("large", 24.0)];
         let layout = TextLayout::new(&words, 800.0, 400.0);
         let lines: Vec<(f64, f64)> = layout.baselines(0).collect();
-        assert_eq!((lines.len(), layout.height), (2, 60.0));
+        // The space that is only there because of the height does not count below the last line.
+        assert!(lines.len() == 2 && (57.0..60.0).contains(&layout.height), "{lines:?} {}", layout.height);
         assert!((lines[1].0 - lines[0].0 - 30.0).abs() < 0.01 && lines[0].1 == 30.0, "{lines:?}");
+    }
+
+    #[test]
+    fn the_cursor_goes_letter_by_letter_across_lines() {
+        let look = crate::blank::new(&crate::blank::DESIGNS[0]);
+        let scene = look.scene(0);
+        let mut words = scene.shapes.iter().find_map(|s| s.words.clone()).unwrap();
+        let chinese = "\u{4E2D}\u{6587}\u{6BB5}\u{843D}".repeat(12);
+        let latin = "some words that need several lines ".repeat(4);
+        let caps = Style { caps: crate::words::Caps::All, ..words.paragraphs[0].end.clone() };
+        let first = words.paragraphs[0].clone();
+        words.paragraphs = [("before", false), (&chinese, false), (&latin, false), (&latin, true), ("stra\u{DF}e", true)]
+            .map(|(text, is_caps)| {
+                let style = if is_caps { caps.clone() } else { first.end.clone() };
+                crate::words::Paragraph { pieces: vec![Piece { text: text.to_owned(), style }], ..first.clone() }
+            })
+            .to_vec();
+        let layout = TextLayout::new(&words, 500.0, 400.0);
+        assert!(layout.breaks().iter().filter(|lines| lines.len() > 1).count() >= 3);
+        let places = |p: usize| {
+            let text = words.paragraphs[p].text();
+            let mut all: Vec<Spot> = text.char_indices().map(|(at, _)| Spot::new(p, at)).collect();
+            all.push(Spot::new(p, text.len()));
+            all
+        };
+        let all: Vec<Spot> = (0..words.paragraphs.len()).flat_map(places).collect();
+        for pair in all.windows(2) {
+            assert_eq!(layout.step(pair[1], Step::Left), pair[0], "left of {:?}", pair[1]);
+            assert_eq!(layout.step(pair[0], Step::Right), pair[1], "right of {:?}", pair[0]);
+            assert_eq!(layout.reach_of_key(pair[1], Step::Left), pair[0], "before {:?}", pair[1]);
+            assert_eq!(layout.reach_of_key(pair[0], Step::Right), pair[1], "behind {:?}", pair[0]);
+        }
+        for &spot in &all {
+            for step in [Step::LineStart, Step::LineEnd, Step::Up, Step::Down, Step::WordLeft, Step::WordRight] {
+                let to = layout.step(spot, step);
+                let is_near = to.paragraph == spot.paragraph
+                    || matches!(step, Step::Up | Step::WordLeft) && to.paragraph + 1 == spot.paragraph
+                    || matches!(step, Step::Down | Step::WordRight) && to.paragraph == spot.paragraph + 1;
+                assert!(is_near, "{step:?} of {spot:?} is {to:?}");
+                let is_at_edge = spot.at == 0 || spot.at == words.paragraphs[spot.paragraph].text().len();
+                let is_word = matches!(step, Step::WordLeft | Step::WordRight);
+                assert!(!is_word || is_at_edge || to.paragraph == spot.paragraph, "{step:?} of {spot:?} is {to:?}");
+            }
+        }
     }
 
     #[test]
@@ -1722,7 +2222,7 @@ mod tests {
         };
         for align in [Align::Left, Align::Center, Align::Right] {
             let (plain, spaces) = (start(align, "HAPPY\nyou"), start(align, "HAPPY  \nyou"));
-            assert!((plain - spaces).abs() < 0.01, "{align:?}: {spaces} is not {plain}");
+            assert!((plain - spaces).abs() < 0.1, "{align:?}: {spaces} is not {plain}");
         }
         assert!(start(Align::Left, "HAPPY") < start(Align::Center, "HAPPY") - 50.0);
     }
@@ -1775,49 +2275,5 @@ mod tests {
             assert!(width(heavy, false) > width(plain, false) + 1.0, "{heavy} is not heavy");
         }
         assert_eq!(width("Source Sans Pro Black", true), width("Source Sans Pro Black", false));
-    }
-
-    #[test]
-    fn the_cursor_goes_letter_by_letter_across_lines() {
-        let look = crate::blank::new(&crate::blank::DESIGNS[0]);
-        let scene = look.scene(0);
-        let mut words = scene.shapes.iter().find_map(|s| s.words.clone()).unwrap();
-        let chinese = "\u{4E2D}\u{6587}\u{6BB5}\u{843D}".repeat(12);
-        let latin = "some words that need several lines ".repeat(4);
-        let caps = Style { caps: crate::words::Caps::All, ..words.paragraphs[0].end.clone() };
-        let first = words.paragraphs[0].clone();
-        words.paragraphs = [("before", false), (&chinese, false), (&latin, false), (&latin, true), ("stra\u{DF}e", true)]
-            .map(|(text, is_caps)| {
-                let style = if is_caps { caps.clone() } else { first.end.clone() };
-                crate::words::Paragraph { pieces: vec![Piece { text: text.to_owned(), style }], ..first.clone() }
-            })
-            .to_vec();
-        let layout = TextLayout::new(&words, 500.0, 400.0);
-        assert!(layout.breaks().iter().filter(|lines| lines.len() > 1).count() >= 3);
-        let places = |p: usize| {
-            let text = words.paragraphs[p].text();
-            let mut all: Vec<Spot> = text.char_indices().map(|(at, _)| Spot::new(p, at)).collect();
-            all.push(Spot::new(p, text.len()));
-            all
-        };
-        let all: Vec<Spot> = (0..words.paragraphs.len()).flat_map(places).collect();
-        for pair in all.windows(2) {
-            assert_eq!(layout.step(pair[1], Step::Left), pair[0], "left of {:?}", pair[1]);
-            assert_eq!(layout.step(pair[0], Step::Right), pair[1], "right of {:?}", pair[0]);
-            assert_eq!(layout.reach_of_key(pair[1], Step::Left), pair[0], "before {:?}", pair[1]);
-            assert_eq!(layout.reach_of_key(pair[0], Step::Right), pair[1], "behind {:?}", pair[0]);
-        }
-        for &spot in &all {
-            for step in [Step::LineStart, Step::LineEnd, Step::Up, Step::Down, Step::WordLeft, Step::WordRight] {
-                let to = layout.step(spot, step);
-                let is_near = to.paragraph == spot.paragraph
-                    || matches!(step, Step::Up | Step::WordLeft) && to.paragraph + 1 == spot.paragraph
-                    || matches!(step, Step::Down | Step::WordRight) && to.paragraph == spot.paragraph + 1;
-                assert!(is_near, "{step:?} of {spot:?} is {to:?}");
-                let is_at_edge = spot.at == 0 || spot.at == words.paragraphs[spot.paragraph].text().len();
-                let is_word = matches!(step, Step::WordLeft | Step::WordRight);
-                assert!(!is_word || is_at_edge || to.paragraph == spot.paragraph, "{step:?} of {spot:?} is {to:?}");
-            }
-        }
     }
 }

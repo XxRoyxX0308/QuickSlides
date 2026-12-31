@@ -11,7 +11,7 @@ use crate::shapes::{self, Tone};
 use crate::style::{Cap, Effects, Fill, Gradient, GradientForm, Join, Line, LineEnd, Picture, Tip};
 use crate::table::Table;
 use crate::text::TextLayout;
-use crate::words::{Piece, Style, Words};
+use crate::words::{Direction, Piece, Style, Words};
 use std::sync::Arc;
 use tiny_skia::{
     FillRule, LineCap, LineJoin, Path, PathBuilder, PathSegment, Pixmap, Point, Stroke, StrokeDash,
@@ -56,7 +56,7 @@ impl View {
         let scale = scale as f32;
         let at = Transform::from_scale(scale, scale).post_translate(-(left as f32), -(top as f32));
         let (prompts, time) = (self.prompts, self.time);
-        Painter { package, canvas: &mut raster, prompts, scale, time }.slide(scene, at);
+        Painter { package, canvas: &mut raster, prompts, scale, time, background: None }.slide(scene, at);
         (raster.pixels, raster.moving)
     }
 }
@@ -91,7 +91,16 @@ fn draw_prompt(shape: &Shape, prompts: Prompts, is_quiet: bool, scale: f32, canv
 
 /// Draws a slide in points. Empty placeholders stay invisible.
 pub fn draw(package: &Package, scene: &Scene, canvas: &mut dyn Canvas, at: Transform) {
-    Painter { package, canvas, prompts: None, scale: 1.0, time: 0 }.slide(scene, at);
+    Painter { package, canvas, prompts: None, scale: 1.0, time: 0, background: None }.slide(scene, at);
+}
+
+/// Draws a shape alone, with this many pixels per point and nothing behind it.
+pub fn shape_alone(package: &Package, shape: &Shape, scale: f32) -> Pixmap {
+    let size = |points: f64| (points * f64::from(scale)).round().max(1.0) as u32;
+    let mut raster = Raster::new(size(shape.frame.w), size(shape.frame.h));
+    let mut painter = Painter { package, canvas: &mut raster, prompts: None, scale, time: 0, background: None };
+    painter.content(shape, Transform::from_scale(scale, scale));
+    raster.pixels
 }
 
 /// Where a picture goes to fill an area without being stretched.
@@ -111,6 +120,8 @@ struct Painter<'a> {
     scale: f32,
     /// For pictures that move, in milliseconds.
     time: u32,
+    /// The background of the slide and where it is, for shapes that look like it.
+    background: Option<(Fill, Area, Transform)>,
 }
 
 impl Painter<'_> {
@@ -120,6 +131,7 @@ impl Painter<'_> {
             self.canvas.fill(&path, &Paint::Solid(Color::WHITE), FillRule::Winding, at);
             self.fill(&path, &scene.background, Tone::Normal, paper, at);
         }
+        self.background = Some((scene.background.clone(), paper, at));
         for shape in &scene.shapes {
             self.shape(shape, at);
         }
@@ -239,6 +251,14 @@ impl Painter<'_> {
                 self.canvas.fill(path, &Paint::Solid(*back), FillRule::EvenOdd, at);
                 self.clipped(path, at, |painter| painter.pattern(name, *front, area, at));
             }
+            Fill::Background => match self.background.clone() {
+                Some((Fill::None, ..)) => self.fill(path, &Fill::Solid(Color::WHITE), tone, area, at),
+                Some((fill @ Fill::Solid(_), ..)) => self.fill(path, &fill, tone, area, at),
+                Some((fill, paper, place)) => self.clipped(path, at, |painter| {
+                    paper.path().into_iter().for_each(|path| painter.fill(&path, &fill, tone, paper, place));
+                }),
+                None => {}
+            },
         }
     }
 
@@ -344,10 +364,7 @@ impl Painter<'_> {
         self.canvas.stroke(&path, &paint, &stroke_of(line), at);
         for (tip, width) in tips {
             match width {
-                Some(width) => {
-                    let stroke = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Miter, ..Stroke::default() };
-                    self.canvas.stroke(&tip, &paint, &stroke, at);
-                }
+                Some(width) => self.canvas.stroke(&tip, &paint, &stroke_of_tip(width), at),
                 None => self.canvas.fill(&tip, &paint, FillRule::Winding, at),
             }
         }
@@ -419,6 +436,10 @@ impl Painter<'_> {
                 row.cells.iter().enumerate().map(move |(x, cell)| (x, y, cell))
             })
         };
+        let area = grid.area(0, 0, (table.columns.len(), table.rows.len()));
+        if let Some(path) = area.path() {
+            self.fill(&path, &table.fill, Tone::Normal, area, at);
+        }
         for (x, y, cell) in cells().filter(|(.., cell)| !cell.is_covered) {
             let area = grid.area(x, y, cell.span);
             if let Some(path) = area.path() {
@@ -575,10 +596,14 @@ impl TableGrid {
 
 /// The height that text needs at a width, with the space around it.
 pub fn needed_height(words: &Words, width: f64) -> f64 {
+    if words.direction != Direction::Across {
+        // Turned text has as much room as the row is high.
+        return 0.0;
+    }
     TextLayout::new(words, width, 0.0).height + words.insets[1] + words.insets[3]
 }
 
-fn toned(color: Color, tone: Tone) -> Color {
+pub fn toned(color: Color, tone: Tone) -> Color {
     let alpha = color.a;
     let color = match tone {
         Tone::Lighter => color.mix(Color::WHITE, 0.4),
@@ -607,14 +632,15 @@ fn gradient_paint(gradient: &Gradient, area: Area) -> Paint {
             let (dx, dy) = (cos * reach, sin * reach);
             Paint::Linear { from: (x - dx, y - dy), to: (x + dx, y + dy), stops }
         }
-        GradientForm::Round([left, top, right, bottom]) => {
+        GradientForm::Round([left, top, right, bottom]) | GradientForm::Circle([left, top, right, bottom]) => {
             let (cx, cy) = (((left + right) / 2.0) as f32, ((top + bottom) / 2.0) as f32);
-            let far = |c: f32| c.max(1.0 - c) * std::f32::consts::SQRT_2;
-            Paint::Radial {
-                center: (area.x + area.w * cx, area.y + area.h * cy),
-                radius: (area.w * far(cx), area.h * far(cy)),
-                stops,
-            }
+            // The last color is at the corner farthest away.
+            let (x, y) = (area.w * cx.max(1.0 - cx), area.h * cy.max(1.0 - cy));
+            let radius = match gradient.form {
+                GradientForm::Circle(_) => (x.hypot(y), x.hypot(y)),
+                _ => (x * std::f32::consts::SQRT_2, y * std::f32::consts::SQRT_2),
+            };
+            Paint::Radial { center: (area.x + area.w * cx, area.y + area.h * cy), radius, stops }
         }
     }
 }
@@ -637,6 +663,11 @@ pub fn stroke_of(line: &Line) -> Stroke {
         miter_limit: 8.0,
         dash: StrokeDash::new(dash, 0.0),
     }
+}
+
+/// The same for the open tip of an arrow.
+pub fn stroke_of_tip(width: f32) -> Stroke {
+    Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Miter, ..Stroke::default() }
 }
 
 /// What a line is made of: itself, which can be shorter than its path, and its tips. Open arrows

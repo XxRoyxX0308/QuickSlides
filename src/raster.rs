@@ -153,9 +153,12 @@ impl Canvas for Raster {
             let scale = letters.size / OUTLINE_SIZE;
             let place = place.pre_scale(scale, scale);
             let clip = self.clips.last();
-            self.pixels.fill_path(&outline, &ink, FillRule::Winding, place, clip);
-            if letters.fake_bold {
-                let stroke = Stroke { width: OUTLINE_SIZE / 28.0, ..Stroke::default() };
+            if letters.hollow.is_none() {
+                self.pixels.fill_path(&outline, &ink, FillRule::Winding, place, clip);
+            }
+            let bold = letters.fake_bold.then_some(OUTLINE_SIZE / 35.0);
+            if let Some(width) = letters.hollow.map(|width| width / scale).or(bold) {
+                let stroke = Stroke { width, ..Stroke::default() };
                 self.pixels.stroke_path(&outline, &ink, &stroke, place, clip);
             }
         }

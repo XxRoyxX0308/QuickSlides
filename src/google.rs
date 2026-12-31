@@ -7,45 +7,46 @@
 //! lines of a fixed height, which it makes too high. Such shapes get a second version. PowerPoint
 //! takes the first one, and Google Slides the one for programs that do not know everything.
 
+use crate::canva;
+use crate::canva_table::{as_box, clear_cell, special_cells};
 use crate::colors::Color;
 use crate::deck::Deck;
+use crate::drawn::{self, Part as PathPart};
 use crate::edit::{self, Target};
 use crate::images;
 use crate::media::{self, Media};
-use crate::package::Package;
-use crate::render;
+use crate::render::{self, TableGrid};
 use crate::scene::{Body, Frame, Scene, Shape, Unit};
 use crate::shapes::EMU;
 use crate::style::{Fill, Line, Tip};
 use crate::text::{
-    CANVA_FONT, GOOGLE_BASELINE, SANS_WIDTHS, SERIF_WIDTHS, TextLayout, google_line, google_space, has_letter,
-    is_chinese, is_traditional, line_height, width,
+    CANVA_FONT, GOOGLE_BASELINE, SANS_WIDTHS, SERIF_WIDTHS, TextLayout, bullet_style, english_name, google_line, google_space,
+    has_font, has_letter, is_chinese, is_traditional, line_height, shrunk, spare_font, width, width_in,
 };
-use crate::typing::{PARAGRAPH_ORDER, RUN_ORDER};
-use crate::words::{Align, Anchor, Direction, Fit, Gap, Maker, Paragraph, Piece, Style, Words, piece_text};
+use crate::typing::{PARAGRAPH_ORDER, RUN_ORDER, solid_fill};
+use crate::words::{Align, Anchor, Bullet, Direction, Fit, Gap, Maker, Paragraph, Piece, Style, Words, piece_text};
 use crate::xml::{Element, Node};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::OnceLock;
-use tiny_skia::{Path, PathSegment, Point, Rect};
+use tiny_skia::Path;
 
 /// Makes a presentation ready to be written.
 pub fn prepare(deck: &mut Deck) {
-    let is_own = made_by_quickslides(&deck.package);
     for slide in 0..deck.len() {
         let scene = deck.scene(slide);
         add_covers(deck, slide, &scene);
         embed_videos(deck, slide);
         if scene.maker == Maker::Google {
             keep_places(deck, slide, &scene);
-        } else if is_own || scene.maker == Maker::Canva {
+        } else {
             add_versions(deck, slide, &scene);
             add_video_links(deck, slide, &scene);
             add_tips(deck, slide, &scene.shapes);
-        } else {
-            continue;
         }
-        keep_link_color(deck, slide, &scene);
+        if scene.maker != Maker::PowerPoint {
+            keep_link_color(deck, slide, &scene);
+        }
     }
 }
 
@@ -54,6 +55,12 @@ pub fn take_back(deck: &mut Deck) {
     fn is_second(e: &Element) -> bool {
         let versions = [first_version(e), e.child("mc:Fallback").and_then(|f| f.elements().next())];
         let [Some(first), Some(second)] = versions else { return false };
+        if drawn::is_special(first) && !drawn::is_special(second) && first.name == second.name {
+            return true;
+        }
+        if first.local() == "graphicFrame" && second.local() == "grpSp" {
+            return true;
+        }
         if first.local() == "pic" {
             let is_video = |e: &Element| e.find("videoFile").is_some();
             return second.local() == "pic" && is_video(first) && !is_video(second);
@@ -74,13 +81,17 @@ pub fn take_back(deck: &mut Deck) {
         first.elements().next().filter(|_| is_own && e.name == "mc:AlternateContent")
     }
     fn has_any(tree: &Element) -> bool {
-        tree.elements().any(|e| is_second(e) || e.local() == "grpSp" && has_any(e))
+        tree.elements().any(|e| is_second(e) || e.elements().any(is_older) || e.local() == "grpSp" && has_any(e))
     }
     fn replace(tree: &mut Element) {
         for node in &mut tree.children {
             let Node::Element(e) = node else { continue };
+            let older = e.elements().find(|e| is_older(e)).cloned();
             if is_second(e) {
                 *e = first_version(e).cloned().unwrap_or_default();
+            } else if let Some(older) = older {
+                e.children.retain(|node| !matches!(node, Node::Element(e) if is_older(e)));
+                e.child_mut("mc:Fallback").into_iter().for_each(|last| last.children.clone_from(&older.children));
             } else if e.local() == "grpSp" {
                 replace(e);
             }
@@ -89,7 +100,8 @@ pub fn take_back(deck: &mut Deck) {
     for slide in 0..deck.len() {
         let path = ["p:cSld", "p:spTree"];
         if deck.root(slide).at(&path).is_some_and(has_any) {
-            deck.root_mut(slide).at_mut(&path).into_iter().for_each(replace);
+            let part = deck.part(slide).to_owned();
+            deck.package.trim(&part, |root| root.at_mut(&path).into_iter().for_each(replace));
         }
     }
 }
@@ -102,12 +114,6 @@ fn all_text(e: &Element) -> String {
         }
     });
     text
-}
-
-pub fn made_by_quickslides(package: &Package) -> bool {
-    let about = package.related("", "extended-properties");
-    let program = about.as_ref().and_then(|part| package.xml(part)?.child("Application"));
-    program.is_some_and(|program| program.text() == "QuickSlides")
 }
 
 /// All texts on a slide that are not part of its design.
@@ -230,48 +236,13 @@ fn drawn_line(node: &Element, shape: &Shape, line: &Line, path: &Path) -> Option
     style.remove_any(&["a:headEnd", "a:tailEnd"]);
     style.set("w", (line.width * EMU).round() as i64);
     let (own, tips) = render::with_tips(path, line);
-    let bounds = tips.iter().map(|(tip, _)| tip.bounds());
-    let bounds = bounds.fold(own.bounds(), |all, tip| {
-        let [left, top] = [all.left().min(tip.left()), all.top().min(tip.top())];
-        let [right, bottom] = [all.right().max(tip.right()), all.bottom().max(tip.bottom())];
-        Rect::from_ltrb(left, top, right, bottom).unwrap_or(all)
-    });
-    let size = |points: f32| (f64::from(points) * EMU).round() as i64;
-    let mut paths = Element::new("a:pathLst");
-    let parts = std::iter::once((&own, true)).chain(tips.iter().map(|(tip, width)| (tip, width.is_some())));
-    for (part, is_line) in parts {
-        let mut e = Element::new("a:path").with("w", size(bounds.width())).with("h", size(bounds.height()));
-        if is_line { e.set("fill", "none") } else { e.set("stroke", 0) }
-        let point = |p: Point| {
-            Element::new("a:pt").with("x", size(p.x - bounds.left())).with("y", size(p.y - bounds.top()))
-        };
-        for step in part.segments() {
-            let (name, points) = match step {
-                PathSegment::MoveTo(a) => ("a:moveTo", vec![a]),
-                PathSegment::LineTo(a) => ("a:lnTo", vec![a]),
-                PathSegment::QuadTo(a, b) => ("a:quadBezTo", vec![a, b]),
-                PathSegment::CubicTo(a, b, c) => ("a:cubicBezTo", vec![a, b, c]),
-                PathSegment::Close => ("a:close", Vec::new()),
-            };
-            e.push(points.into_iter().fold(Element::new(name), |step, p| step.add(point(p))));
-        }
-        paths.push(e);
-    }
-    let mut geometry = Element::new("a:custGeom");
-    ["a:avLst", "a:gdLst", "a:ahLst", "a:cxnLst"].into_iter().for_each(|name| geometry.push(Element::new(name)));
-    let area = Element::new("a:rect").with("l", 0).with("t", 0).with("r", "r").with("b", "b");
-    // How far the middle of what is drawn is from the middle of the line.
-    let old = shape.frame;
-    let aside = f64::from(bounds.left() + bounds.right()) / 2.0 - old.w / 2.0;
-    let down = f64::from(bounds.top() + bounds.bottom()) / 2.0 - old.h / 2.0;
-    let (aside, down) = (if old.flip_h { -aside } else { aside }, if old.flip_v { -down } else { down });
-    let (sin, cos) = old.turn.to_radians().sin_cos();
-    let (w, h) = (f64::from(bounds.width()), f64::from(bounds.height()));
-    let (x, y) = old.center();
-    let (x, y) = (x + aside * cos - down * sin - w / 2.0, y + aside * sin + down * cos - h / 2.0);
+    let tip = |(tip, width): &(Path, Option<f32>)| (tip.clone(), if width.is_some() { PathPart::Line } else { PathPart::Area });
+    let parts: Vec<(Path, PathPart)> = std::iter::once((own, PathPart::Line)).chain(tips.iter().map(tip)).collect();
+    let bounds = drawn::bounds(parts.iter().map(|(path, _)| path))?;
+    let parts: Vec<(&Path, PathPart)> = parts.iter().map(|(path, part)| (path, *part)).collect();
     let mut place = Element::new("a:xfrm");
-    edit::write_frame(&mut place, &shape.unit.write(Frame { x, y, w, h, ..old }));
-    let mut look = Element::new("p:spPr").add(place).add(geometry.add(area).add(paths));
+    edit::write_frame(&mut place, &shape.unit.write(drawn::part_of(shape.frame, bounds)));
+    let mut look = Element::new("p:spPr").add(place).add(drawn::outline(&parts, bounds));
     if let Some(fill) = style.child("a:solidFill") {
         look.push(fill.clone());
     }
@@ -288,9 +259,13 @@ pub fn first_style(paragraph: &Paragraph) -> &Style {
 }
 
 pub fn largest(paragraph: &Paragraph) -> f64 {
-    let sizes = paragraph.pieces.iter().filter(|piece| !piece.text.is_empty()).map(|p| p.style.size);
-    let largest = sizes.fold(0.0, f64::max);
-    if largest > 0.0 { largest } else { paragraph.end.size }
+    let largest = |is_seen: fn(&str) -> bool| {
+        let pieces = paragraph.pieces.iter().filter(|piece| is_seen(&piece.text));
+        Some(pieces.map(|piece| piece.style.size).fold(0.0, f64::max)).filter(|size| *size > 0.0)
+    };
+    // Line breaks only count if there are no letters.
+    let size = largest(|text| !text.trim_matches('\n').is_empty()).or_else(|| largest(|text| !text.is_empty()));
+    size.unwrap_or(paragraph.end.size)
 }
 
 /// Writes lines and gaps as high as they are, and the space at the edge of the text as a part of
@@ -378,6 +353,17 @@ pub fn set_inset(body: &mut Element, name: &str, points: f64) {
     body.need("a:bodyPr", &order).set(name, (points * EMU).round() as i64);
 }
 
+/// Bent text would be stretched to the size of its shape, so it becomes straight. The insets of turned
+/// text turn with it there.
+fn straighten(body: &mut Element, words: &Words) {
+    body.child_mut("a:bodyPr").into_iter().for_each(|frame| frame.remove("a:prstTxWarp"));
+    if words.direction != Direction::Across {
+        for (name, inset) in ["lIns", "tIns", "rIns", "bIns"].into_iter().zip(words.insets_along()) {
+            set_inset(body, name, inset);
+        }
+    }
+}
+
 /// Google Slides shows all links in the color that the design has for them. A slide can say that
 /// another color of the design has this role.
 fn keep_link_color(deck: &mut Deck, slide: usize, scene: &Scene) {
@@ -409,9 +395,16 @@ fn keep_link_color(deck: &mut Deck, slide: usize, scene: &Scene) {
 
 /// Fonts that Google Slides does not have, those that it has and that look like them, and what
 /// says how wide these are.
-const SIMILAR: [(&str, &str, Option<&str>); 6] = [
+const SIMILAR: [(&str, &str, Option<&str>); 11] = [
     // The same font under its new name.
     ("Source Sans Pro", "Source Sans 3", None),
+    // It has only one weight there.
+    ("Calibri Light", "Calibri Light", Some("Calibri")),
+    // Chinese names of fonts that not every computer has.
+    ("\u{9ED1}\u{4F53}", "SimHei", None),
+    ("\u{6977}\u{4F53}", "KaiTi", None),
+    ("\u{4EFF}\u{5B8B}", "FangSong", None),
+    ("Segoe UI", "Noto Sans", Some(SANS_WIDTHS)),
     ("Selawik", "Noto Sans", Some(SANS_WIDTHS)),
     ("Canva Sans", "Noto Sans", Some(SANS_WIDTHS)),
     // The same font again, which is a bit different here.
@@ -446,7 +439,7 @@ pub fn family_of(name: &str) -> &str {
 }
 
 /// Whether Google Slides has a font. The list was made by giving it many names.
-fn is_known(name: &str) -> bool {
+pub fn is_known(name: &str) -> bool {
     static KNOWN: OnceLock<HashSet<String>> = OnceLock::new();
     let all = || include_str!("../assets/google-fonts.txt").lines().map(str::to_lowercase).collect();
     // The letters of these are signs, which no other font has.
@@ -465,9 +458,16 @@ pub struct Other {
 
 /// Another font for one that Google Slides does not have. It would take Arial for all of them.
 fn other_font(name: &str) -> Option<Other> {
+    let english = english_name(name).filter(|english| !english.eq_ignore_ascii_case(name));
+    if let Some(english) = english {
+        let known = || Other { name: english.clone(), widths: None, is_bold: false };
+        return Some(other_font(&english).unwrap_or_else(known));
+    }
     let family = family_of(name);
     let weight = name[family.len()..].replace("Semibold", "SemiBold");
-    if let Some((_, similar, widths)) = SIMILAR.iter().find(|(own, ..)| own.eq_ignore_ascii_case(family)) {
+    let similar = |name: &str| SIMILAR.iter().find(|(own, ..)| own.eq_ignore_ascii_case(name));
+    let similar = similar(name).map(|found| (found, "")).or_else(|| Some((similar(family)?, weight.as_str())));
+    if let Some(((_, similar, widths), weight)) = similar {
         let widths = widths.map(|widths| format!("{widths}{weight}"));
         return Some(Other { name: format!("{similar}{weight}"), widths, is_bold: false });
     }
@@ -490,26 +490,72 @@ pub fn with_font(style: &Style, font: Option<&str>) -> Style {
     Style { latin: Some(font.to_owned()), asian: None, symbol: None, bold, ..style.clone() }
 }
 
+/// The font for a letter that the font of the text does not have. Google Slides does not look at the
+/// one that a file names for Chinese, but it has the usual ones.
+fn spare_font_there(maker: Maker, style: &Style, letter: char, text: &str) -> Option<String> {
+    if maker == Maker::Canva {
+        let font = style.latin.as_deref().unwrap_or_default();
+        return (!has_letter(font, letter) && has_letter(CANVA_FONT, letter)).then(|| CANVA_FONT.to_owned());
+    }
+    let spare = spare_font(style, letter)?;
+    let name = english_name(&spare).unwrap_or(spare);
+    if is_known(&name) {
+        return Some(name);
+    }
+    is_chinese(letter).then(|| similar_chinese(&name, text)).flatten().map(str::to_owned)
+}
+
+fn similar_chinese(font: &str, text: &str) -> Option<&'static str> {
+    let (start, usual, simple) = CHINESE.iter().find(|(start, ..)| font.starts_with(start))?;
+    if start.is_empty() && text.contains(|letter| matches!(letter, '\u{3041}'..='\u{30FA}')) {
+        return Some("Noto Sans JP");
+    }
+    Some(if is_traditional(text) { *usual } else { *simple })
+}
+
 /// By how much the letters of a text have to move apart to be as wide together in Google Slides, which
 /// has kerning and maybe another font.
 fn space_for(text: &str, style: &Style, look: &Look, font: Option<&str>) -> f64 {
     let there = width(text, &with_font(style, font), true);
-    (width(text, style, look.kerning) - there) / text.chars().count().max(1) as f64
+    (width_in(look.maker, text, style, look.kerning) - there) / text.chars().count().max(1) as f64
 }
 
-fn has_other_font(paragraph: &Paragraph) -> bool {
-    let mut pieces = paragraph.pieces.iter().filter(|piece| !piece.text.trim().is_empty());
-    pieces.any(|piece| piece.style.latin.as_deref().and_then(other_font).is_some())
-}
-
-fn needs_version(shape: &Shape, target: Target, words: &Words) -> bool {
-    let is_fixed = |p: &Paragraph| matches!(p.line, Gap::Points(_)) && !p.text().trim().is_empty();
-    if words.maker == Maker::Canva || words.paragraphs.iter().any(|p| is_fixed(p) || has_other_font(p)) {
-        return true;
+/// Writes the sizes that shrunk text has in PowerPoint, as others shrink it in their own way. Returns
+/// the text as it is then, if it was shrunk.
+pub fn unshrink(node: &mut Element, cell: Option<(usize, usize)>, words: &Words) -> Option<Words> {
+    let words = shrunk(words)?;
+    let body = edit::text_body_mut(node, cell)?;
+    let frame = body.need("a:bodyPr", &["a:bodyPr", "a:lstStyle", "a:p"]);
+    frame.remove_any(&["a:normAutofit", "a:spAutoFit", "a:noAutofit"]);
+    frame.put(Element::new("a:noAutofit"), &["a:prstTxWarp", "a:noAutofit", "a:scene3d", "a:sp3d", "a:flatTx", "a:extLst"]);
+    let write = |place: &mut Element, style: &Style| {
+        place.set("sz", (style.size * 100.0).round() as i64);
+        if style.spacing != 0.0 {
+            place.set("spc", (style.spacing * 100.0).round() as i64);
+        }
+    };
+    for (e, paragraph) in body.elements_mut().filter(|e| e.name == "a:p").zip(&words.paragraphs) {
+        if let Gap::Share(_) = paragraph.line {
+            set_gap(e, "a:lnSpc", paragraph.line);
+        }
+        if let (Gap::Points(points), Bullet::Sign(_) | Bullet::Number(..)) = (paragraph.bullet_size, &paragraph.bullet) {
+            let size = Element::new("a:buSzPts").with("val", (points * 100.0).round() as i64);
+            let style = e.need("a:pPr", &["a:pPr", "a:r"]);
+            style.remove_any(&["a:buSzTx", "a:buSzPct"]);
+            style.put(size, &PARAGRAPH_ORDER);
+        }
+        let mut pieces = paragraph.pieces.iter();
+        for run in e.elements_mut() {
+            if piece_text(run, 1).is_some()
+                && let Some(piece) = pieces.next()
+            {
+                write(run.need("a:rPr", &TEXT_ORDER), &piece.style);
+            }
+        }
+        let order = ["a:pPr", "a:br", "a:r", "a:fld", "a:endParaRPr"];
+        write(e.need("a:endParaRPr", &order), &paragraph.end);
     }
-    let layout = target.cell.is_none().then(|| render::lay_out(words, shape.text_area));
-    let ends = |index| layout.as_ref().map_or(Vec::new(), |layout| line_ends(words, layout, index, 0.0));
-    (0..words.paragraphs.len()).any(|index| ends(index).iter().any(|end| end.space.is_some()))
+    Some(words)
 }
 
 /// What makes a line end in Google Slides where it ends here.
@@ -528,7 +574,13 @@ pub struct End {
 fn line_ends(words: &Words, layout: &TextLayout, index: usize, more: f64) -> Vec<End> {
     let paragraph = &words.paragraphs[index];
     let is_shrunk = matches!(words.fit, Fit::Shrink { size, .. } if size < 1.0);
-    if words.direction != Direction::Across || paragraph.is_rtl || is_shrunk {
+    // Nobody knows here where lines end in a font that only Google Slides has.
+    let is_guess = |piece: &Piece| {
+        let font = piece.style.latin.as_deref().filter(|_| !piece.text.trim().is_empty());
+        font.is_some_and(|font| !has_font(font) && other_font(font).is_none())
+    };
+    let is_guess = paragraph.pieces.iter().any(is_guess);
+    if words.direction != Direction::Across || paragraph.is_rtl || is_shrunk || is_guess {
         return Vec::new();
     }
     let text = paragraph.text();
@@ -541,19 +593,19 @@ fn line_ends(words: &Words, layout: &TextLayout, index: usize, more: f64) -> Vec
         // The numbers in the file are rounded, and those of Google Slides, too.
         let less = ((count * 0.01 + 0.05 - free) / count).clamp(0.0, 0.1);
         let has_next = !line.ends_with('\n') && !text[at..].trim_matches(' ').is_empty();
-        let space = has_next.then(|| end_space(paragraph, &text, at, free, layout.kerning)).flatten();
+        let space = has_next.then(|| end_space(paragraph, &text, at, free, (words.maker, layout.kerning))).flatten();
         ends.push(End { at, less, space, is_kept: false });
         start = at;
     }
     ends
 }
 
-/// The same, without anything that keeps them as they are.
-pub fn plain_ends(layout: &TextLayout, index: usize) -> Vec<End> {
-    layout.ends(index).into_iter().map(|(at, _)| End { at, less: 0.0, space: None, is_kept: false }).collect()
+/// The same for lines that end at these places, without anything but a line break that keeps them so.
+pub fn plain_ends(ends: &[(usize, f64)], is_kept: bool) -> Vec<End> {
+    ends.iter().map(|(at, _)| End { at: *at, less: 0.0, space: None, is_kept }).collect()
 }
 
-fn end_space(paragraph: &Paragraph, text: &str, at: usize, free: f64, kerning: bool) -> Option<f64> {
+fn end_space(paragraph: &Paragraph, text: &str, at: usize, free: f64, (maker, kerning): (Maker, bool)) -> Option<f64> {
     let last = text[..at].chars().next_back()?;
     let rest = &text[at..];
     let first = rest.chars().next()?;
@@ -571,59 +623,177 @@ fn end_space(paragraph: &Paragraph, text: &str, at: usize, free: f64, kerning: b
     let style = &style?.style;
     let can_break = last == ' ' || is_chinese(last) || is_chinese(first);
     let is_inside = last.is_alphanumeric() && first.is_alphanumeric() || style.link.is_some();
-    let needed = width(next, style, kerning) * 0.97 - 1.0 + if last == ' ' { style.size * 0.25 } else { 0.0 };
+    let needed = width_in(maker, next, style, kerning) * 0.97 - 1.0 + if last == ' ' { style.size * 0.25 } else { 0.0 };
     if can_break { needed < free } else { !is_inside }.then(|| free.max(0.0))
 }
 
+/// Gives shapes with a fill or a line that only PowerPoint knows a second version. Those with a text
+/// come later, and get what is returned here as a start.
+fn simple_looks(deck: &mut Deck, slide: usize, shapes: &[Shape], looks: &mut HashMap<u32, Element>) {
+    for shape in shapes.iter().filter(|shape| !shape.is_fixed && !shape.is_substitute) {
+        simple_looks(deck, slide, shape.children(), looks);
+        let Some(node) = edit::shape_mut(deck.root_mut(slide), shape.id).cloned() else { continue };
+        let part = deck.part(slide).to_owned();
+        if let Some(new) = drawn::without_special(deck, &part, &node, shape) {
+            looks.insert(shape.id, new);
+        }
+    }
+}
+
+/// The name of the version that PowerPoint made for older programs. Another one takes its place.
+const OLDER: &str = "older";
+
+fn is_older(e: &Element) -> bool {
+    e.name == "mc:Choice" && e.attr("Requires") == Some(OLDER)
+}
+
+/// Tables with formulas have two versions already, and Google Slides takes the one for older programs.
+/// It has pictures in its cells, which are not shown there.
+fn replace_older(deck: &mut Deck, slide: usize, shapes: &[Shape]) {
+    for shape in shapes.iter().filter(|shape| shape.is_substitute && !shape.is_fixed) {
+        let Body::Table(table) = &shape.body else { continue };
+        let (pictures, places) = special_cells(shape, table);
+        if pictures.is_empty() && places.is_empty() {
+            continue;
+        }
+        let place = edit::place_mut(deck.root_mut(slide), shape.id).and_then(|place| place.child("mc:Fallback"));
+        let Some(older) = place.and_then(|older| older.elements().next()).cloned() else { continue };
+        let shape = Shape { is_substitute: false, ..shape.clone() };
+        let mut second = older.clone();
+        fit(&mut second, &shape, &texts(std::slice::from_ref(&shape)));
+        let second = with_special_cells(deck, slide, second, &older, &shape);
+        let Some(place) = edit::place_mut(deck.root_mut(slide), shape.id) else { continue };
+        let is_last = |node: &Node| matches!(node, Node::Element(e) if e.name == "mc:Fallback");
+        let Some(last) = place.children.iter().position(is_last) else { continue };
+        let choice = Element::new("mc:Choice").with("xmlns:older", "urn:quickslides:older").with("Requires", OLDER);
+        place.children[last] = Node::Element(Element::new("mc:Fallback").add(second));
+        place.children.insert(last, Node::Element(choice.add(older)));
+    }
+}
+
+/// Puts what Google Slides does not show in the cells of a table into shapes that lie on it.
+fn with_special_cells(deck: &mut Deck, slide: usize, mut second: Element, own: &Element, shape: &Shape) -> Element {
+    let Body::Table(table) = &shape.body else { return second };
+    let (pictures, places) = special_cells(shape, table);
+    if pictures.is_empty() && places.is_empty() {
+        return second;
+    }
+    let mut boxes = Vec::new();
+    for place in &places {
+        let mut own = own.clone();
+        let node = edit::cell_mut(&mut own, Some((place.row, place.column))).and_then(|cell| as_box(cell, place));
+        boxes.extend(node.map(|mut node| {
+            fit(&mut node, &place.shape, &[(Target { shape: shape.id, cell: None }, place.words)]);
+            node
+        }));
+    }
+    for (row, cells) in table.rows.iter().enumerate() {
+        for (column, cell) in cells.cells.iter().enumerate() {
+            let is_special = places.iter().any(|place| (place.row, place.column) == (row, column));
+            if is_special || matches!(cell.fill, Fill::Picture(_)) {
+                edit::cell_mut(&mut second, Some((row, column))).into_iter().for_each(clear_cell);
+            }
+        }
+    }
+    let part = deck.part(slide).to_owned();
+    let pictures = pictures.iter().filter_map(|cell| drawn::as_picture(deck, &part, cell));
+    let seen = std::iter::once(second).chain(pictures).collect();
+    canva::bundle(shape, seen, boxes).unwrap_or_default()
+}
+
 fn add_versions(deck: &mut Deck, slide: usize, scene: &Scene) {
-    let mut places: Vec<(Target, &Words)> = texts(&scene.shapes);
-    places.retain(|(target, words)| {
-        scene.shape(target.shape).is_some_and(|shape| needs_version(shape, *target, words))
-    });
+    let places = texts(&scene.shapes);
+    let mut looks = HashMap::new();
+    simple_looks(deck, slide, &scene.shapes, &mut looks);
     let mut ids: Vec<u32> = places.iter().map(|(target, _)| target.shape).collect();
     ids.dedup();
     for id in ids {
         let Some(shape) = scene.shape(id) else { continue };
-        let Some(node) = edit::shape_mut(deck.root_mut(slide), id) else { continue };
-        let mut second = node.clone();
-        for (target, words) in places.iter().filter(|(target, _)| target.shape == id) {
-            let more = if target.cell.is_none() { move_lines(&mut second, shape, words) } else { 0.0 };
-            let layout = target.cell.is_none().then(|| render::lay_out(words, shape.text_area));
-            let Some(body) = edit::text_body_mut(&mut second, target.cell) else { continue };
-            let paragraphs = words.paragraphs.iter().zip(sizes(words)).enumerate();
-            for (e, (index, (paragraph, size))) in body.elements_mut().filter(|e| e.name == "a:p").zip(paragraphs) {
-                let look = Look {
-                    other_font,
-                    space: None,
-                    is_canva: words.maker == Maker::Canva,
-                    kerning: layout.as_ref().map_or(words.maker != Maker::Canva, |layout| layout.kerning),
-                    spaces: layout.as_ref().map_or(&[], |layout| layout.spaces(index)),
-                    ends: layout.as_ref().map_or(Vec::new(), |layout| line_ends(words, layout, index, more)),
-                };
-                use_known_fonts(e, paragraph, &look);
-                if is_free(paragraph) {
-                    let order = ["a:pPr", "a:br", "a:r", "a:fld", "a:endParaRPr"];
-                    e.need("a:endParaRPr", &order).set("sz", (size * 100.0).round() as i64);
-                }
-                if let (Gap::Points(points), Some(_)) = (paragraph.line, target.cell) {
-                    set_gap(e, "a:lnSpc", Gap::Share(points / line_height(size)));
-                }
+        let Some(node) = edit::shape_mut(deck.root_mut(slide), id).cloned() else { continue };
+        let mut second = looks.remove(&id).unwrap_or_else(|| node.clone());
+        let words: Vec<(Target, &Words)> = places.iter().filter(|(target, _)| target.shape == id).copied().collect();
+        fit(&mut second, shape, &words);
+        let second = with_special_cells(deck, slide, second, &node, shape);
+        edit::shape_mut(deck.root_mut(slide), id).into_iter().for_each(|node| put_versions(node, second.clone()));
+    }
+    for (id, second) in looks {
+        if let Some(node) = edit::shape_mut(deck.root_mut(slide), id) {
+            put_versions(node, second);
+        }
+    }
+    replace_older(deck, slide, &scene.shapes);
+}
+
+/// Writes texts of a shape so that Google Slides has them in the same place.
+fn fit(second: &mut Element, shape: &Shape, places: &[(Target, &Words)]) {
+    let grid = keep_rows(second, shape);
+    for (target, words) in places {
+        let shrunk = unshrink(second, target.cell, words);
+        let words = shrunk.as_ref().unwrap_or(words);
+        let area = match (&grid, &shape.body, target.cell) {
+            (Some(grid), Body::Table(table), Some((row, column))) => {
+                let cell = grid.area(column, row, table.rows[row].cells[column].span);
+                [0.0, 0.0, cell.w as f64, cell.h as f64]
+            }
+            _ => shape.text_area,
+        };
+        let layout = render::lay_out(words, area);
+        let more = match move_lines(second, target.cell, words, &layout, area[3] - area[1]) {
+            Some(down) if target.cell.is_none() => move_box(second, shape, words, &layout, down),
+            _ => 0.0,
+        };
+        move_bullets(second, target.cell, words, &layout);
+        let Some(body) = edit::text_body_mut(second, target.cell) else { continue };
+        if target.cell.is_none() {
+            straighten(body, words);
+        }
+        let paragraphs = words.paragraphs.iter().zip(sizes(words)).enumerate();
+        for (e, (index, (paragraph, size))) in body.elements_mut().filter(|e| e.name == "a:p").zip(paragraphs) {
+            let look = Look {
+                other_font,
+                spare_font: spare_font_there,
+                space: None,
+                maker: words.maker,
+                kerning: layout.kerning
+                    && paragraph.pieces.iter().all(|piece| piece.style.kerning || piece.text.trim().is_empty()),
+                spaces: layout.spaces(index),
+                ends: line_ends(words, &layout, index, more),
+                is_in_table: target.cell.is_some(),
+            };
+            use_known_fonts(e, paragraph, &look);
+            if is_free(paragraph) {
+                let order = ["a:pPr", "a:br", "a:r", "a:fld", "a:endParaRPr"];
+                e.need("a:endParaRPr", &order).set("sz", (size * 100.0).round() as i64);
             }
         }
-        put_versions(node, second);
     }
+}
+
+/// Writes how high the rows of a table are, which can follow from their text.
+fn keep_rows(e: &mut Element, shape: &Shape) -> Option<TableGrid> {
+    let Body::Table(table) = &shape.body else { return None };
+    let grid = TableGrid::new(table, shape.frame.w);
+    let rows = e.at_mut(&["a:graphic", "a:graphicData", "a:tbl"])?.elements_mut().filter(|e| e.name == "a:tr");
+    for (row, place) in rows.zip(grid.rows.windows(2)) {
+        row.set("h", (f64::from(place[1] - place[0]) * EMU).round() as i64);
+    }
+    Some(grid)
 }
 
 /// What a paragraph looks like here, apart from its styles, and what another program does with it.
 pub struct Look<'a> {
     pub other_font: fn(&str) -> Option<Other>,
+    pub spare_font: fn(Maker, &Style, char, &str) -> Option<String>,
     /// The space between all letters, as a share of their size. Without it each part gets its own.
     pub space: Option<f64>,
-    pub is_canva: bool,
+    /// Where the text comes from.
+    pub maker: Maker,
     pub kerning: bool,
     /// See [`TextLayout::spaces`].
     pub spaces: &'a [(Range<usize>, f32)],
     pub ends: Vec<End>,
+    /// Whether the text is in a table, where Google Slides does not look for the font of the design.
+    pub is_in_table: bool,
 }
 
 /// Letters next to each other that look the same in Google Slides.
@@ -637,7 +807,7 @@ struct Part {
     /// Whether the line ends behind it, but not the text.
     is_last: bool,
     /// The font for Chinese letters, if it is not the one of the text.
-    chinese: Option<&'static str>,
+    chinese: Option<String>,
     /// The space after each letter, if it is not the usual one.
     space: Option<f64>,
 }
@@ -654,6 +824,8 @@ pub fn use_known_fonts(e: &mut Element, paragraph: &Paragraph, look: &Look) {
     let text = paragraph.text();
     let (mut pieces, mut end) = (paragraph.pieces.iter(), 0);
     let mut nodes = Vec::new();
+    // The size of the letters before a line break. A larger one would make their line higher.
+    let mut size = f64::INFINITY;
     for mut node in std::mem::take(&mut e.children) {
         let piece = match &mut node {
             Node::Element(e) if e.name == "a:endParaRPr" => {
@@ -685,12 +857,18 @@ pub fn use_known_fonts(e: &mut Element, paragraph: &Paragraph, look: &Look) {
                     nodes.push(Node::Element(line_break));
                 }
             }
+            size = piece.style.size;
             continue;
         }
         if matches!(run.local(), "r" | "fld" | "br") {
             let part = Part::new(piece.text.clone());
-            set_font(run.need("a:rPr", &TEXT_ORDER), &piece.style, &part, look);
+            let place = run.need("a:rPr", &TEXT_ORDER);
+            set_font(place, &piece.style, &part, look);
+            if piece.text == "\n" && piece.style.size > size {
+                place.set("sz", (size * 100.0).round() as i64);
+            }
         }
+        size = if piece.text.ends_with('\n') { f64::INFINITY } else { piece.style.size };
         nodes.push(node);
     }
     e.children = nodes;
@@ -701,10 +879,9 @@ pub fn use_known_fonts(e: &mut Element, paragraph: &Paragraph, look: &Look) {
 /// or further apart, and that the space after the last letter of a line does not count there.
 fn parts(paragraph: &Paragraph, text: &str, range: Range<usize>, style: &Style, look: &Look) -> Vec<Part> {
     let font = style.latin.as_deref().unwrap_or_default();
-    let similar = CHINESE.iter().find(|(start, ..)| font.starts_with(start));
-    let similar = similar.map(|(_, usual, simple)| if is_traditional(text) { *usual } else { *simple });
-    let is_other = (look.other_font)(font).is_some();
-    let similar = similar.filter(|_| is_other);
+    let font = english_name(font).unwrap_or_else(|| font.to_owned());
+    // Canva shows a whole line in one font, and finds the Chinese letters itself.
+    let similar = (look.other_font)(&font).filter(|_| look.space.is_none()).and_then(|_| similar_chinese(&font, text));
     let has_side = matches!(paragraph.align, Align::Center | Align::Right) && style.spacing != 0.0;
     // Another font can only be as wide in every line if each has its own space.
     let has_other = |piece: &Piece| piece.style.latin.as_deref().and_then(look.other_font).is_some();
@@ -728,14 +905,14 @@ fn parts(paragraph: &Paragraph, text: &str, range: Range<usize>, style: &Style, 
         };
         let chinese = match letter {
             ' '..='~' => None,
-            _ if look.is_canva && !has_letter(font, letter) && has_letter(CANVA_FONT, letter) => Some(CANVA_FONT),
-            _ => similar.filter(|_| is_chinese(letter)),
+            _ => (look.spare_font)(look.maker, style, letter, text)
+                .or_else(|| similar.filter(|_| is_chinese(letter)).map(str::to_owned)),
         };
         let part = Part { line, is_end, chinese, space, ..Part::new(letter.to_string()) };
         match parts.last_mut() {
             Some(last)
-                if last.chinese == chinese
-                    && last.space == space
+                if last.chinese == part.chinese
+                    && last.space == part.space
                     && last.is_end == is_end
                     && (last.line == line || !is_exact) =>
             {
@@ -770,8 +947,8 @@ fn hide(place: &mut Element, part: &Part) {
 
 fn set_font(place: &mut Element, style: &Style, part: &Part, look: &Look) {
     let old = style.latin.as_deref();
-    let other = match part.chinese {
-        Some(name) => Some(Other { name: name.to_owned(), widths: None, is_bold: false }),
+    let other = match &part.chinese {
+        Some(name) => Some(Other { name: name.clone(), widths: None, is_bold: false }),
         None => old.and_then(look.other_font),
     };
     let mut spacing = part.space.unwrap_or(style.spacing);
@@ -780,6 +957,17 @@ fn set_font(place: &mut Element, style: &Style, part: &Part, look: &Look) {
         spacing = space * style.size;
     } else if !part.text.is_empty() && part.chinese.is_none() && (widths.is_some() || !look.kerning) {
         spacing += space_for(&part.text, style, look, widths);
+    }
+    // Links get a line below them if the file does not say something else.
+    if style.link.is_some() && !style.underline {
+        place.set("u", "none");
+        place.put(Element::new("a:uFill").add(Element::new("a:noFill")), &RUN_ORDER);
+    }
+    if let (true, Some(font)) = (look.is_in_table, old) {
+        let name = Element::new("a:latin").with("typeface", font);
+        if place.child("a:latin").is_none() {
+            place.put(name, &RUN_ORDER);
+        }
     }
     if let Some(other) = other {
         if other.is_bold {
@@ -794,6 +982,13 @@ fn set_font(place: &mut Element, style: &Style, part: &Part, look: &Look) {
                 place.put(Element::new(name).with("typeface", &other.name), &RUN_ORDER);
             }
         }
+    }
+    // Letters that are hollow or have several colors get one color. Links in files from PowerPoint
+    // have the color of the design, whatever they say themselves.
+    let is_link = style.link.is_some() && look.maker == Maker::PowerPoint;
+    if is_link || style.hollow.is_some() || place.child("a:gradFill").is_some() {
+        place.remove_any(&["a:ln", "a:noFill", "a:gradFill"]);
+        place.put(solid_fill(style.color), &RUN_ORDER);
     }
     // The file has hundredths of a point.
     if (spacing - style.spacing).abs() > 0.005 {
@@ -823,12 +1018,57 @@ fn sizes(words: &Words) -> Vec<f64> {
 struct Lines {
     first: f64,
     last: f64,
-    /// From one line to the next.
-    step: f64,
-    /// Which share of the usual height this is in Google Slides.
+    /// Which share of their usual height the lines have in Google Slides.
     share: f64,
-    /// From the top of a line to its baseline in Google Slides.
-    baseline: f64,
+    /// How far the first line begins above its baseline there.
+    above: f64,
+    /// How far the last line reaches below its baseline there, and how far without extra space.
+    below: f64,
+    least: f64,
+    /// The size of the letters in the last line.
+    size: f64,
+}
+
+impl Lines {
+    /// Takes the baselines of the first and the last line, the height of a line, and the size of the
+    /// letters in each of them.
+    fn new(first: f64, last: f64, height: f64, sizes: &[f64]) -> Lines {
+        let [start, end] = [sizes.first(), sizes.last()].map(|size| size.copied().unwrap_or(1.0));
+        let usual: f64 = sizes.iter().skip(1).zip(sizes).map(|(_, size)| line_height(*size)).sum();
+        let baseline = GOOGLE_BASELINE as f64;
+        let more = baseline * (end - start);
+        let share = match (last - first) / (usual + more).max(1.0) {
+            _ if sizes.len() < 2 => height / line_height(start),
+            share if share > 1.0 => (last - first - more) / usual,
+            share => share,
+        };
+        let down = baseline * end * share.min(1.0);
+        Lines {
+            first,
+            last,
+            share,
+            above: baseline * start * share.min(1.0),
+            below: line_height(end) * share - down,
+            least: line_height(end) * share.min(1.0) - down,
+            size: end,
+        }
+    }
+
+    fn move_to(&mut self, first: f64) {
+        (self.first, self.last) = (first, self.last + first - self.first);
+    }
+
+    /// Lets a single line end a bit earlier, so that there is room for what follows. Only its share
+    /// can do that, and the room above it makes up for the rest.
+    fn shorten(&mut self, less: f64) {
+        let (size, baseline) = (self.size, GOOGLE_BASELINE as f64);
+        let usual = line_height(size) - baseline * size;
+        let below = self.below - less;
+        let share = if below > usual { (below + baseline * size) / line_height(size) } else { below / usual };
+        if self.first == self.last && share > 0.5 {
+            *self = Lines::new(self.first, self.last, line_height(size) * share, &[size]);
+        }
+    }
 }
 
 /// How much more room than here a line can need. In the PDF files that Google Slides makes, letters
@@ -840,7 +1080,8 @@ const SPARE: f64 = 1.08;
 fn missing_width(shape: &Shape, words: &Words, layout: &TextLayout) -> Option<(f64, f64)> {
     let breaks = |paragraph: &Paragraph| paragraph.text().matches('\n').count();
     let mut paragraphs = words.paragraphs.iter().enumerate();
-    if !words.wraps || !paragraphs.all(|(i, p)| layout.baselines(i).count() == breaks(p) + 1 && !p.is_rtl) {
+    // Google Slides also breaks lines in boxes that say that they must not break.
+    if !paragraphs.all(|(i, p)| layout.baselines(i).count() == breaks(p) + 1 && !p.is_rtl) {
         return None;
     }
     let align = words.paragraphs.first()?.align;
@@ -879,44 +1120,62 @@ pub fn spare_width(shape: &Shape, words: &Words, layout: &TextLayout) -> Option<
 }
 
 /// Changes the space around the lines so that they are in Google Slides where they are here. Returns
-/// how much wider the box is then.
-fn move_lines(e: &mut Element, shape: &Shape, words: &Words) -> f64 {
+/// how far the text has to move down on top of that, or nothing if its lines stay as they are.
+fn move_lines(
+    e: &mut Element,
+    cell: Option<(usize, usize)>,
+    words: &Words,
+    layout: &TextLayout,
+    room: f64,
+) -> Option<f64> {
     let is_shrunk = matches!(words.fit, Fit::Shrink { size, spacing } if size < 1.0 || spacing < 1.0);
     if words.direction != Direction::Across || words.columns > 1 || is_shrunk {
-        return 0.0;
+        return None;
     }
-    let layout = render::lay_out(words, shape.text_area);
     let mut all: Vec<Lines> = Vec::new();
     for (index, (paragraph, size)) in words.paragraphs.iter().zip(sizes(words)).enumerate() {
         let own: Vec<(f64, f64)> = layout.baselines(index).collect();
-        let (Some(&(first, height)), Some(&(last, _))) = (own.first(), own.last()) else { return 0.0 };
-        let step = match paragraph.line {
-            Gap::Share(_) if own.len() > 1 => (last - first) / (own.len() - 1) as f64,
-            _ => height,
-        };
-        let share = step / line_height(size);
-        let baseline = GOOGLE_BASELINE as f64 * size * share.min(1.0);
-        all.push(Lines { first, last, step, share, baseline });
+        let (Some(&(first, height)), Some(&(last, _))) = (own.first(), own.last()) else { return None };
+        let is_free = is_free(paragraph);
+        let sizes = layout.sizes(index).into_iter().map(|own| if is_free || own == 0.0 { size } else { own });
+        let mut sizes: Vec<f64> = sizes.collect();
+        // There a large bullet makes its line higher.
+        if let (Some(size), Some(_)) = (sizes.first_mut(), layout.sign(index)) {
+            *size = size.max(bullet_style(paragraph, first_style(paragraph)).size);
+        }
+        all.push(Lines::new(first, last, height, &sizes));
     }
     // Empty lines are right below what is above them. Those at the top go by the text that follows.
-    let free: Vec<bool> = words.paragraphs.iter().map(is_free).collect();
+    let free: Vec<bool> = words.paragraphs.iter().map(|p| p.text().trim().is_empty()).collect();
     let start = free.iter().take_while(|free| **free).count();
     for index in (start + 1..all.len()).filter(|index| free[*index]) {
         let above = &all[index - 1];
-        let first = above.last - above.baseline + above.step + all[index].baseline;
-        (all[index].first, all[index].last) = (first, first);
+        let first = above.last + above.below + all[index].above;
+        all[index].move_to(first);
     }
     for index in (0..start.min(all.len() - 1)).rev() {
         let below = &all[index + 1];
-        let first = below.first - below.baseline - all[index].step + all[index].baseline;
-        (all[index].first, all[index].last) = (first, first);
+        let last = below.first - below.above - all[index].below;
+        let first = last - (all[index].last - all[index].first);
+        all[index].move_to(first);
     }
-    let (Some(first), Some(last)) = (all.first(), all.last()) else { return 0.0 };
-    // How much is above and below the baselines at the ends. A higher last line has no space below it.
-    let above = first.baseline;
-    let below = last.step / last.share.max(1.0) - last.baseline;
-    let room = shape.text_area[3] - shape.text_area[1];
-    let (top, bottom) = (first.first - above, room - last.last - below);
+    for index in 1..all.len() {
+        let less = all[index - 1].last + all[index - 1].below + all[index].above - all[index].first;
+        if less > 0.05 {
+            all[index - 1].shorten(less);
+        }
+    }
+    let (first, last) = (all.first()?, all.last()?);
+    let top = first.first - first.above;
+    // The gaps above the paragraphs, which go by where the one above ends there.
+    let mut end = top;
+    let mut gaps = Vec::new();
+    for lines in &all {
+        gaps.push((lines.first - lines.above - end).max(0.0));
+        end += gaps.last().unwrap_or(&0.0) + lines.above + lines.last - lines.first + lines.below;
+    }
+    // A higher last line has no space below it.
+    let bottom = room - (end - last.below + last.least);
     let [_, old_top, _, old_bottom] = words.insets;
     // How far the whole box moves, where there is no other way.
     let mut down = 0.0;
@@ -935,24 +1194,120 @@ fn move_lines(e: &mut Element, shape: &Shape, words: &Words) -> f64 {
             [least + (top - bottom).max(0.0), least + (bottom - top).max(0.0)]
         }
     };
-    let Some(body) = edit::text_body_mut(e, None) else { return 0.0 };
-    set_inset(body, "tIns", insets[0]);
-    set_inset(body, "bIns", insets[1]);
-    let mut above: Option<&Lines> = None;
-    for (paragraph, lines) in body.elements_mut().filter(|e| e.name == "a:p").zip(&all) {
-        let before = above.map_or(0.0, |a| lines.first - lines.baseline - a.last - a.step + a.baseline);
-        set_gap(paragraph, "a:lnSpc", Gap::Share(lines.share));
-        set_gap(paragraph, "a:spcBef", Gap::Points(before.max(0.0)));
-        set_gap(paragraph, "a:spcAft", Gap::Points(0.0));
-        above = Some(lines);
+    if let Some(place) = edit::cell_mut(e, cell) {
+        let edges = place.need("a:tcPr", &["a:txBody", "a:tcPr", "a:extLst"]);
+        edges.set("marT", (insets[0] * EMU).round() as i64);
+        edges.set("marB", (insets[1] * EMU).round() as i64);
     }
+    let body = edit::text_body_mut(e, cell)?;
+    if cell.is_none() {
+        set_inset(body, "tIns", insets[0]);
+        set_inset(body, "bIns", insets[1]);
+    }
+    for (paragraph, (lines, gap)) in body.elements_mut().filter(|e| e.name == "a:p").zip(all.iter().zip(gaps)) {
+        set_gap(paragraph, "a:lnSpc", Gap::Share(lines.share));
+        set_gap(paragraph, "a:spcBef", Gap::Points(gap));
+        set_gap(paragraph, "a:spcAft", Gap::Points(0.0));
+    }
+    Some(down)
+}
+
+/// How wide the signs are that Google Slides has instead of those of Wingdings, for letters that are 1
+/// high.
+const SIGNS: [(char, f64); 9] = [
+    ('\u{A7}', 0.354), ('\u{D8}', 0.861), ('\u{FC}', 0.8), ('q', 0.884), ('v', 0.888), ('l', 0.604),
+    ('n', 0.604), ('u', 0.836), ('\u{E0}', 0.957),
+];
+
+/// Puts bullets where they are here. Google Slides lets each one end half of its size behind the
+/// place where the file says that it begins.
+fn move_bullets(e: &mut Element, cell: Option<(usize, usize)>, words: &Words, layout: &TextLayout) {
+    const PIXEL: f64 = 0.75;
+    let own_sign = |(index, p): (usize, &Paragraph)| Some(sign_of(&p.bullet, layout.sign(index)?.text)?.to_string());
+    let signs: Vec<Option<String>> = words.paragraphs.iter().enumerate().map(own_sign).collect();
+    let place = |(index, p): (usize, &Paragraph)| {
+        let own = layout.sign(index)?;
+        let sign = signs[index].as_deref().unwrap_or(own.text);
+        if p.is_rtl || !matches!(p.align, Align::Left | Align::Justify) {
+            return None;
+        }
+        let style = bullet_style(p, first_style(p));
+        let letter = sign.chars().next()?;
+        let letter = char::from_u32(letter as u32 & 0xFF).filter(|_| matches!(letter, '\u{F000}'..='\u{F0FF}')).unwrap_or(letter);
+        let is_sign = style.latin.as_deref().is_some_and(|font| font.starts_with("Wingdings"));
+        let width = match SIGNS.iter().find(|(own, _)| is_sign && *own == letter) {
+            Some((_, share)) => share * style.size,
+            None => {
+                let other = style.latin.as_deref().and_then(other_font).and_then(|other| other.widths);
+                width(sign, &with_font(&style, other.as_deref()), true)
+            }
+        };
+        let half = (style.size / 2.0 / PIXEL).round() * PIXEL;
+        // A bullet can move the first line aside, but there it would move them all.
+        let left = if layout.baselines(index).count() == 1 { p.left + own.more } else { p.left };
+        Some((own.x + width - half, left))
+    };
+    let places: Vec<Option<(f64, f64)>> = words.paragraphs.iter().enumerate().map(place).collect();
+    if places.iter().all(Option::is_none) {
+        return;
+    }
+    // Nothing can begin outside of the box, so its edge moves instead.
+    let least = places.iter().flatten().map(|(start, _)| *start).fold(0.0, f64::min);
+    let more = if cell.is_none() { (-least).min(words.insets[0]) } else { 0.0 };
+    let Some(body) = edit::text_body_mut(e, cell) else { return };
+    if more > 0.0 {
+        set_inset(body, "lIns", words.insets[0] - more);
+    }
+    let all = words.paragraphs.iter().zip(places).zip(signs);
+    for (e, ((p, place), sign)) in body.elements_mut().filter(|e| e.name == "a:p").zip(all) {
+        let (start, left) = place.unwrap_or((p.left + p.indent, p.left));
+        let style = e.need("a:pPr", &["a:pPr", "a:r"]);
+        style.set("marL", ((left + more) * EMU).round() as i64);
+        style.set("indent", ((start.max(-more) - left) * EMU).round() as i64);
+        if let Some(sign) = sign {
+            style.remove("a:buAutoNum");
+            style.put(Element::new("a:buChar").with("char", sign), &PARAGRAPH_ORDER);
+        }
+    }
+}
+
+/// A sign for a number of a kind that Google Slides does not have, such as Chinese ones. It takes only
+/// one letter.
+fn sign_of(bullet: &Bullet, text: &str) -> Option<char> {
+    let Bullet::Number(kind, _) = bullet else { return None };
+    let is_known = ["arabicP", "alpha", "roman"].iter().any(|known| kind.starts_with(known));
+    let mut letters = text.chars().filter(|letter| !"().".contains(*letter));
+    letters.next().filter(|_| !is_known && letters.next().is_none())
+}
+
+/// Gives lines the room at the edges of a box, where the box itself has to stay as it is.
+fn use_edges(e: &mut Element, shape: &Shape, words: &Words, layout: &TextLayout) -> Option<f64> {
+    let (missing, side) = missing_width(shape, words, layout)?;
+    let [left, _, right, _] = words.insets;
+    let less = match side {
+        0.0 => (missing / 2.0).min(left).min(right),
+        1.0 => missing.min(right),
+        _ => missing.min(left),
+    };
+    let body = edit::text_body_mut(e, None)?;
+    if side <= 0.0 {
+        set_inset(body, "lIns", left - less);
+    }
+    if side >= 0.0 {
+        set_inset(body, "rIns", right - less);
+    }
+    Some(if side == 0.0 { less * 2.0 } else { less })
+}
+
+/// Moves a box down, and makes it wide enough for its lines. Returns how much wider it is then.
+fn move_box(e: &mut Element, shape: &Shape, words: &Words, layout: &TextLayout, down: f64) -> f64 {
     // Nobody can see where a box without fill and line is, so it can move and grow.
     let old = shape.frame;
     let is_bare = shape.fill == Fill::None && shape.line.is_none();
     if !is_bare || shape.unit != Unit::default() || old.flip_h || old.flip_v || shape.text_turn != 0.0 {
-        return 0.0;
+        return use_edges(e, shape, words, layout).unwrap_or(0.0);
     }
-    let more = missing_width(shape, words, &layout).or_else(|| spare_width(shape, words, &layout));
+    let more = missing_width(shape, words, layout).or_else(|| spare_width(shape, words, layout));
     let (more, side) = more.unwrap_or_default();
     if down.abs() > 0.05 || more > 0.0 {
         let right = more / 2.0 * side;

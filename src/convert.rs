@@ -9,6 +9,7 @@ use crate::package::Package;
 use crate::scene::Frame;
 use crate::shapes::{ANGLE, EMU};
 use crate::style::Tip;
+use crate::table::NO_STYLE;
 use crate::typing;
 use crate::words::{Align, Anchor, Gap};
 use crate::xml::{Element, build};
@@ -561,7 +562,8 @@ impl Writer<'_> {
     }
 
     fn table(&mut self, columns: &[f64], rows: &[(f64, Vec<Cell>)]) -> Element {
-        let mut table = Element::new("a:tbl").add(Element::new("a:tblPr"));
+        let style = Element::new("a:tableStyleId").with_text(NO_STYLE);
+        let mut table = Element::new("a:tbl").add(Element::new("a:tblPr").add(style));
         let mut grid = Element::new("a:tblGrid");
         for width in columns {
             grid.push(Element::new("a:gridCol").with("w", emu(*width).max(0)));

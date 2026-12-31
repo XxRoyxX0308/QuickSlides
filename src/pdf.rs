@@ -216,10 +216,13 @@ impl PdfCanvas<'_, '_> {
         let slanted = Transform::from_row(1.0, 0.0, letters.slant, 1.0, first.x, first.y);
         self.within(at.pre_concat(slanted), |canvas| {
             canvas.set_fill(&Paint::Solid(letters.color), FillRule::Winding);
-            if letters.fake_bold {
+            if letters.hollow.is_some() {
+                canvas.surface.set_fill(None);
+            }
+            if let Some(width) = letters.hollow.or(letters.fake_bold.then_some(size / 35.0)) {
                 canvas.surface.set_stroke(Some(paint::Stroke {
                     paint: rgb(letters.color).into(),
-                    width: size / 28.0,
+                    width,
                     opacity: share(letters.color.a),
                     ..Default::default()
                 }));

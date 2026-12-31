@@ -18,7 +18,7 @@ pub const SHAPE_ORDER: [&str; 14] = [
     "a:xfrm", "a:custGeom", "a:prstGeom", "a:noFill", "a:solidFill", "a:gradFill", "a:blipFill",
     "a:pattFill", "a:grpFill", "a:ln", "a:effectLst", "a:effectDag", "a:scene3d", "a:sp3d",
 ];
-const LINE_ORDER: [&str; 11] = [
+pub const LINE_ORDER: [&str; 11] = [
     "a:noFill", "a:solidFill", "a:gradFill", "a:pattFill", "a:prstDash", "a:custDash", "a:round",
     "a:bevel", "a:miter", "a:headEnd", "a:tailEnd",
 ];
@@ -119,12 +119,18 @@ pub fn place_mut(slide: &mut Element, id: u32) -> Option<&mut Element> {
 
 /// The text body of a shape, or of a cell in it.
 pub fn text_body_mut(shape: &mut Element, cell: Option<(usize, usize)>) -> Option<&mut Element> {
-    let Some((row, column)) = cell else {
+    if cell.is_none() {
         return shape.elements_mut().find(|e| e.local() == "txBody");
-    };
+    }
+    cell_mut(shape, cell)?.child_mut("a:txBody")
+}
+
+/// A cell of a table, by its row and its column.
+pub fn cell_mut(shape: &mut Element, cell: Option<(usize, usize)>) -> Option<&mut Element> {
+    let (row, column) = cell?;
     let table = shape.at_mut(&["a:graphic", "a:graphicData", "a:tbl"])?;
     let row = table.elements_mut().filter(|e| e.name == "a:tr").nth(row)?;
-    row.elements_mut().filter(|e| e.name == "a:tc").nth(column)?.child_mut("a:txBody")
+    row.elements_mut().filter(|e| e.name == "a:tc").nth(column)
 }
 
 fn emu(points: f64) -> i64 {
@@ -317,6 +323,10 @@ impl Deck {
             let fill = color.map_or(Element::new("a:noFill"), typing::solid_fill);
             properties.put(fill, &SHAPE_ORDER);
         });
+        // The shape could have looked like the background.
+        if let Some(shape) = shape_mut(self.root_mut(slide), id) {
+            shape.unset("useBgFill");
+        }
     }
 
     pub fn set_line(&mut self, slide: usize, id: u32, change: LineChange) {
@@ -1123,7 +1133,7 @@ fn prune_animations(e: &mut Element, is_known: &dyn Fn(&Element) -> bool) {
 fn grown(shape: &Shape, words: &Words, place: Frame) -> Frame {
     let [left, top, right, bottom] = shape.text_area;
     let layout = render::lay_out(words, shape.text_area);
-    let [inset_left, inset_top, inset_right, inset_bottom] = words.insets;
+    let [inset_left, inset_top, inset_right, inset_bottom] = words.insets_along();
     let own = layout.height + inset_top + inset_bottom;
     let wide = layout.width.ceil() + 1.0 + inset_left + inset_right;
     let is_across = words.direction == crate::words::Direction::Across;
@@ -1163,7 +1173,8 @@ fn shrunk(shape: &Shape, words: &Words) -> (f64, f64) {
     let [left, top, right, bottom] = shape.text_area;
     let (width, height) = (right - left, bottom - top);
     let is_across = words.direction == crate::words::Direction::Across;
-    let room = if is_across { height } else { width } - words.insets[1] - words.insets[3];
+    let [_, above, _, below] = words.insets_along();
+    let room = if is_across { height } else { width } - above - below;
     let fits = |&(size, spacing): &(f64, f64)| {
         let words = Words { fit: Fit::Shrink { size, spacing }, ..words.clone() };
         TextLayout::new(&words, width, height).height <= room + 0.5

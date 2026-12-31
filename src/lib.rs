@@ -9,8 +9,11 @@
 //! - `scene`: a slide with everything looked up, made of `shapes`, `colors`, `style`, `words`,
 //!   `table`, `chart` (with `numbers`) and `images` (with `metafile`, and `film` for those that move)
 //! - `render`, `text`: drawing a scene on a `canvas`, which is a picture (`raster`) or a `pdf`
+//! - `widths`: how wide letters are in fonts that are often missing
 //! - `embedded`: fonts that come inside a presentation
-//! - `google`, `canva`: what files need to look the same in Google Slides and in Canva
+//! - `google`, `canva`, `canva_text`, `canva_table`: what files need to look the same in Google Slides
+//!   and in Canva
+//! - `plain`, `drawn`: simple shapes and pictures in place of what only PowerPoint knows
 //! - `blank`: new presentations
 //! - `open`: files of all kinds. `ppt` (with `ppt_shapes`) and `odp` (with `odp_shapes`,
 //!   `odp_paths` and `svm`) read those of other programs, and `convert` makes new ones of them
@@ -26,6 +29,8 @@
 pub mod app;
 pub mod blank;
 pub mod canva;
+pub mod canva_table;
+pub mod canva_text;
 pub mod canvas;
 pub mod clipboard;
 pub mod chart;
@@ -33,6 +38,7 @@ pub mod colors;
 pub mod convert;
 pub mod deck;
 pub mod document;
+pub mod drawn;
 pub mod edit;
 pub mod embedded;
 pub mod export;
@@ -55,6 +61,7 @@ pub mod open;
 pub mod package;
 pub mod pdf;
 pub mod pictures;
+pub mod plain;
 pub mod player;
 pub mod ppt;
 pub mod ppt_shapes;
@@ -67,10 +74,12 @@ pub mod stage;
 pub mod store;
 pub mod strip;
 pub mod style;
+pub mod svg;
 pub mod svm;
 pub mod table;
 pub mod text;
 pub mod theme;
 pub mod typing;
+pub mod widths;
 pub mod words;
 pub mod xml;

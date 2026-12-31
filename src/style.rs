@@ -1,6 +1,7 @@
 //! Fills, lines and shadows, with what they take over from the theme.
 
 use crate::colors::{Color, Palette, share};
+use crate::images;
 use crate::package::{Package, Rel};
 use crate::shapes::{ANGLE, EMU};
 use crate::xml::Element;
@@ -14,6 +15,8 @@ pub enum Fill {
     Gradient(Gradient),
     Picture(Box<Picture>),
     Pattern { name: String, front: Color, back: Color },
+    /// What the background of the slide has at this place.
+    Background,
 }
 
 impl Fill {
@@ -26,7 +29,7 @@ impl Fill {
                 Some(first.1.mix(last.1, 0.5))
             }
             Fill::Pattern { front, back, .. } => Some(front.mix(*back, 0.5)),
-            Fill::None | Fill::Picture(_) => None,
+            Fill::None | Fill::Picture(_) | Fill::Background => None,
         }
     }
 }
@@ -44,6 +47,8 @@ pub enum GradientForm {
     Line { angle: f64, is_scaled: bool },
     /// Begins in the middle of this part of the shape: left, top, right, bottom from 0 to 1.
     Round([f64; 4]),
+    /// The same, but it stays a circle in shapes that are not as high as they are wide.
+    Circle([f64; 4]),
 }
 
 /// A picture, and how it lies in its shape.
@@ -111,6 +116,16 @@ pub struct Line {
 }
 
 impl Line {
+    /// Makes the tips larger, as PowerPoint also draws an outline around those of lines that say that
+    /// their corners are sharp.
+    pub fn outline_tips(&mut self) {
+        for end in [&mut self.start, &mut self.end] {
+            if end.tip == Tip::Triangle {
+                (end.width, end.length) = (end.width * 4.75 / 3.0, end.length * 6.5 / 3.0);
+            }
+        }
+    }
+
     pub fn solid(width: f64, color: Color) -> Line {
         Line {
             width,
@@ -166,6 +181,9 @@ pub struct Shadow {
     pub offset: (f64, f64),
 }
 
+/// In how many steps two colors blend.
+const BLEND: usize = 12;
+
 /// Everything that decides what the names in one part mean: its colors, its references, and
 /// the theme.
 #[derive(Clone)]
@@ -174,6 +192,8 @@ pub struct Look<'a> {
     pub theme: Option<&'a Element>,
     pub palette: Palette,
     pub rels: Arc<Vec<Rel>>,
+    /// Whether two colors blend into each other as in PowerPoint.
+    pub blends: bool,
 }
 
 impl<'a> Look<'a> {
@@ -201,6 +221,12 @@ impl<'a> Look<'a> {
             _ => self.style("a:fillStyleLst", index),
         };
         style.and_then(|e| look.fill(e)).unwrap_or_default()
+    }
+
+    /// The color and the width of the lines around letters.
+    pub fn outline_of(&self, letters: &Element) -> Option<(Color, f64)> {
+        let line = letters.child("a:ln")?;
+        Some((self.fill_in(line)?.color()?, line.number("w").unwrap_or(9_525.0) / EMU))
     }
 
     /// The fill among the children of an element such as `p:spPr`, if it says anything.
@@ -243,10 +269,20 @@ impl<'a> Look<'a> {
         if stops.len() < 2 {
             return stops.first().map(|stop| Fill::Solid(stop.1));
         }
+        // PowerPoint mixes two colors like light, and begins and ends slowly. With more colors it does
+        // what everybody does.
+        if let ([(start, from), (end, to)], true) = (&stops[..], self.blends) {
+            let steps = (0..=BLEND).map(|step| {
+                let part = step as f32 / BLEND as f32;
+                (start + (end - start) * part, from.blend(*to, part * part * (3.0 - 2.0 * part)))
+            });
+            stops = steps.collect();
+        }
         let form = match (e.child("a:path"), e.child("a:lin")) {
             (Some(path), _) => {
                 let middle = path.child("a:fillToRect").map_or([0.5; 4], sides);
-                GradientForm::Round([middle[0], middle[1], 1.0 - middle[2], 1.0 - middle[3]])
+                let middle = [middle[0], middle[1], 1.0 - middle[2], 1.0 - middle[3]];
+                if path.attr("path") == Some("circle") { GradientForm::Circle(middle) } else { GradientForm::Round(middle) }
             }
             (None, line) => GradientForm::Line {
                 angle: line.and_then(|l| l.number("ang")).unwrap_or(0.0) / ANGLE,
@@ -259,10 +295,12 @@ impl<'a> Look<'a> {
     /// Reads `a:blipFill` or `p:blipFill`.
     pub fn picture(&self, e: &Element) -> Option<Picture> {
         let blip = e.child("a:blip")?;
-        let rel = self.rel(blip.attr("r:embed").or_else(|| blip.attr("r:link"))?)?;
-        if rel.is_outside {
-            return None;
-        }
+        // Icons are drawings, with a picture for old programs. New files leave that one out.
+        let drawing = blip.find("svgBlip").and_then(|e| self.rel(e.attr("r:embed")?));
+        let opens = |part: &str| self.package.bytes(part).is_some_and(|file| images::open(&file, &Effects::default()).is_some());
+        let drawing = drawing.filter(|rel| !rel.is_outside && opens(&rel.target));
+        let usual = || self.rel(blip.attr("r:embed").or_else(|| blip.attr("r:link"))?);
+        let rel = drawing.or_else(usual).filter(|rel| !rel.is_outside)?;
         let tile = e.child("a:tile").map(|tile| {
             let length = |name| tile.number(name).unwrap_or(0.0) / EMU;
             let scale = |name| tile.attr(name).and_then(share).filter(|s| *s > 0.0).unwrap_or(1.0);

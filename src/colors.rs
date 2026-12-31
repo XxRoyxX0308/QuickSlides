@@ -35,6 +35,17 @@ impl Color {
         self.r as f32 * 0.3 + self.g as f32 * 0.59 + self.b as f32 * 0.11 > 150.0
     }
 
+    /// The same as [`Self::mix`], but the way of PowerPoint, which is brighter.
+    pub fn blend(self, other: Color, share: f32) -> Color {
+        let (from, to) = (self.channels(), other.channels());
+        let share = f64::from(share);
+        let part = |i: usize| {
+            let more = if to[i] > from[i] { share } else { 1.0 - share };
+            from[i].min(to[i]) + (to[i] - from[i]).abs() * from_linear(more)
+        };
+        Color { a: self.a + (other.a - self.a) * share as f32, ..self.with_channels([part(0), part(1), part(2)]) }
+    }
+
     /// Between this color and another one.
     pub fn mix(self, other: Color, share: f32) -> Color {
         let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * share).round() as u8;

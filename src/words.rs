@@ -30,6 +30,8 @@ pub struct Words {
     pub direction: Direction,
     pub columns: usize,
     pub column_gap: f64,
+    /// The space above the first paragraph and below the last one counts, too.
+    pub has_outer_gaps: bool,
     pub fit: Fit,
     pub maker: Maker,
 }
@@ -43,6 +45,16 @@ impl Words {
     pub fn text(&self) -> String {
         let lines: Vec<String> = self.paragraphs.iter().map(Paragraph::text).collect();
         lines.join("\n")
+    }
+
+    /// The insets as the lines of turned text see them: at their start, above, at their end and below.
+    pub fn insets_along(&self) -> [f64; 4] {
+        let [left, top, right, bottom] = self.insets;
+        match self.direction {
+            Direction::Across => [left, top, right, bottom],
+            Direction::Down | Direction::DownUpright => [top, right, bottom, left],
+            Direction::Up => [bottom, left, top, right],
+        }
     }
 }
 
@@ -61,6 +73,18 @@ pub enum Direction {
     /// The same, but Chinese and Japanese letters stay upright.
     DownUpright,
     Up,
+}
+
+impl Direction {
+    /// The one that a `vert` attribute stands for.
+    pub fn named(name: Option<&str>) -> Direction {
+        match name {
+            Some("vert") => Direction::Down,
+            Some("eaVert" | "wordArtVert" | "wordArtVertRtl" | "mongolianVert") => Direction::DownUpright,
+            Some("vert270") => Direction::Up,
+            _ => Direction::Across,
+        }
+    }
 }
 
 /// What happens to text that is too long for its shape.
@@ -94,8 +118,11 @@ pub struct Paragraph {
     pub level: usize,
     pub align: Align,
     pub is_rtl: bool,
+    /// A sign such as a full stop can be outside of the text at the end of a line.
+    pub hangs: bool,
     /// Distances in points. The first line begins at `left + indent`.
     pub left: f64,
+    pub right: f64,
     pub indent: f64,
     pub line: Gap,
     pub before: Gap,
@@ -143,6 +170,8 @@ pub struct Style {
     pub underline: bool,
     pub strike: bool,
     pub color: Color,
+    /// Only the outlines of the letters are drawn. This is how wide they are, in points.
+    pub hollow: Option<f64>,
     pub highlight: Option<Color>,
     pub latin: Option<String>,
     pub asian: Option<String>,
@@ -152,6 +181,8 @@ pub struct Style {
     pub shift: f64,
     /// Extra space between letters in points.
     pub spacing: f64,
+    /// Whether letters such as `Yo` are closer together. PowerPoint does this from some size on.
+    pub kerning: bool,
     pub caps: Caps,
     pub link: Option<String>,
 }
@@ -180,6 +211,8 @@ pub struct Styles<'a> {
     pub bodies: Vec<&'a Element>,
     pub slide_number: usize,
     pub maker: Maker,
+    /// Whether links have the color of the design even if their letters have another one.
+    pub has_design_links: bool,
 }
 
 const LEVELS: [&str; 9] = [
@@ -217,16 +250,11 @@ impl<'a> Styles<'a> {
             },
             is_centered: attr("anchorCtr").is_some_and(crate::xml::is_true),
             wraps: attr("wrap") != Some("none"),
-            direction: match attr("vert") {
-                Some("vert") => Direction::Down,
-                Some("eaVert" | "wordArtVert" | "mongolianVert" | "wordArtVertRtl") => {
-                    Direction::DownUpright
-                }
-                Some("vert270") => Direction::Up,
-                _ => Direction::Across,
-            },
+            direction: Direction::named(attr("vert")),
             columns: attr("numCol").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 16),
             column_gap: number("spcCol", 0.0),
+            has_outer_gaps: self.maker == Maker::Google
+                || self.maker == Maker::PowerPoint && attr("spcFirstLastPara").is_some_and(crate::xml::is_true),
             fit: fit.unwrap_or(Fit::None),
             maker: self.maker,
         }
@@ -255,6 +283,12 @@ impl<'a> Styles<'a> {
             let e = plain_version(e).unwrap_or(e);
             pieces.push(Piece { text, style: texts.style(e.child("a:rPr")) });
         }
+
+        // The end of a paragraph looks like its last letters, unless the file says more.
+        let end = match (p.child("a:endParaRPr"), pieces.last()) {
+            (None, Some(last)) => last.style.clone(),
+            (end, _) => texts.style(end),
+        };
 
         let bullet = match choice(&["buNone", "buChar", "buAutoNum", "buBlip"]) {
             Some(e) => match e.local() {
@@ -297,7 +331,12 @@ impl<'a> Styles<'a> {
                 _ => Align::Left,
             },
             is_rtl: attr("rtl").is_some_and(crate::xml::is_true),
+            // PowerPoint only does so where Chinese, Japanese or Korean is one of the languages.
+            hangs: self.maker == Maker::PowerPoint
+                && attr("hangingPunct").is_some_and(crate::xml::is_true)
+                && p.elements().filter_map(|e| e.child("a:rPr").or((e.name == "a:endParaRPr").then_some(e))).any(is_asian),
             left: length("marL").unwrap_or(0.0),
+            right: length("marR").unwrap_or(0.0),
             indent: length("indent").unwrap_or(0.0),
             line: gap("a:lnSpc").unwrap_or(Gap::Share(1.0)),
             before: gap("a:spcBef").unwrap_or(Gap::Points(0.0)),
@@ -309,9 +348,15 @@ impl<'a> Styles<'a> {
             bullet_size,
             tabs: tabs.collect(),
             tab_size: length("defTabSz").filter(|size| *size > 1.0).unwrap_or(72.0),
-            end: texts.style(p.child("a:endParaRPr")),
+            end,
         }
     }
+}
+
+/// Whether letters are marked as Chinese, Japanese or Korean, or could be.
+fn is_asian(e: &Element) -> bool {
+    let mut names = ["lang", "altLang"].into_iter().filter_map(|name| e.attr(name));
+    names.any(|name| ["zh", "ja", "ko"].iter().any(|start| name.starts_with(start)))
 }
 
 /// Math has a plain version for programs that cannot show it.
@@ -359,24 +404,23 @@ impl<'a> Texts<'a, '_> {
 
         let color_in = |layers: &[&Element]| {
             layers.iter().find_map(|e| match look.fill_in(e)? {
-                // Hollow letters are drawn in the color of their line.
-                Fill::None => {
-                    let line = e.child("a:ln").and_then(|line| look.fill_in(line)?.color());
-                    Some(line.unwrap_or(Color { a: 0.0, ..Color::BLACK }))
-                }
+                Fill::None => Some(look.outline_of(e).map_or(Color { a: 0.0, ..Color::BLACK }, |line| line.0)),
                 fill => fill.color(),
             })
         };
+        let filled = layers().find_map(|e| Some((e, look.fill_in(e)?)));
+        let hollow = filled.filter(|(_, fill)| matches!(fill, Fill::None)).and_then(|(e, _)| look.outline_of(e));
         let link = own.and_then(|e| e.child("a:hlinkClick"));
         let link = link.and_then(|e| look.rel(e.attr("r:id")?)).filter(|rel| rel.is_outside);
         // What the file says about the letters of a link counts. Only links without a look of their
         // own get the one that the design has for links. Google Slides always says how links look.
+        // PowerPoint only listens if the link says that the letters count.
         let is_google = self.styles.maker == Maker::Google;
         let keeps_color = is_google
             || own
                 .and_then(|e| e.child("a:hlinkClick")?.find("hlinkClr")?.attr("val"))
                 .is_some_and(|value| value == "tx");
-        let has_color = own.is_some_and(|e| look.fill_in(e).is_some());
+        let has_color = own.is_some_and(|e| look.fill_in(e).is_some()) && !self.styles.has_design_links;
         let color = link.filter(|_| !keeps_color && !has_color).and_then(|_| look.palette.named("hlink"));
         let color = color
             .or_else(|| color_in(&shape))
@@ -421,6 +465,7 @@ impl<'a> Texts<'a, '_> {
             },
             strike: attr("strike").is_some_and(|s| s != "noStrike"),
             color,
+            hollow: hollow.map(|line| line.1),
             highlight: own
                 .and_then(|e| e.child("a:highlight"))
                 .and_then(|e| look.palette.color_in(e)),
@@ -432,6 +477,8 @@ impl<'a> Texts<'a, '_> {
             language,
             shift: attr("baseline").and_then(share).unwrap_or(0.0),
             spacing: attr("spc").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 100.0,
+            kerning: self.styles.maker != Maker::PowerPoint
+                || attr("kern").and_then(|v| v.parse::<f64>().ok()).is_some_and(|v| v > 0.0 && size >= v / 100.0),
             caps: match attr("cap") {
                 Some("all") => Caps::All,
                 Some("small") => Caps::Small,

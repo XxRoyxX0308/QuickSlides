@@ -3,6 +3,7 @@
 use crate::film::{self, Timing};
 use crate::metafile;
 use crate::style::Effects;
+use crate::svg;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage, imageops};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -165,7 +166,7 @@ pub fn open_at(file: &Arc<[u8]>, effects: &Effects, time: u32) -> Option<Arc<Ima
 fn decode(file: &Arc<[u8]>, effects: &Effects) -> Option<Image> {
     let (pixels, is_jpeg) = match read(file) {
         Some(read) => read,
-        None => (metafile::draw(file)?, false),
+        None => (metafile::draw(file).or_else(|| svg::draw(file))?, false),
     };
     let image = changed(file, pixels, is_jpeg, effects)?;
     Some(Image { timing: Timing::read(file).map(Arc::new), ..image })
@@ -227,7 +228,7 @@ fn apply(image: &mut RgbaImage, effects: &Effects) {
 
 /// The size in points that a picture says it has.
 pub fn natural_size(file: &[u8]) -> Option<(f64, f64)> {
-    if let Some(size) = metafile::size(file) {
+    if let Some(size) = metafile::size(file).or_else(|| svg::size(file)) {
         return Some(size);
     }
     let reader = ImageReader::new(Cursor::new(file)).with_guessed_format().ok()?;
@@ -269,6 +270,21 @@ pub fn kind(file: &[u8]) -> Option<(&'static str, &'static str)> {
         Tiff => ("tiff", "image/tiff"),
         _ => return None,
     })
+}
+
+/// Writes something that was drawn as a file. Photos become much smaller files as JPEG. Returns the
+/// file, its ending and its type.
+pub fn encode(pixels: &Pixmap, is_photo: bool) -> Option<(Vec<u8>, &'static str, &'static str)> {
+    let data = pixels.data().as_chunks::<4>().0;
+    if !is_photo || data.iter().any(|pixel| pixel[3] < 255) {
+        return Some((pixels.encode_png().ok()?, "png", "image/png"));
+    }
+    let rgb: Vec<u8> = data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let image = image::RgbImage::from_raw(pixels.width(), pixels.height(), rgb)?;
+    let mut bytes = Vec::new();
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92);
+    image.write_with_encoder(encoder).ok()?;
+    Some((bytes, "jpeg", "image/jpeg"))
 }
 
 /// A picture from outside, ready for a slide: the file, its ending and type, and its size.

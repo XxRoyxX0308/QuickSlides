@@ -60,10 +60,11 @@ impl Deck {
         Ok(deck)
     }
 
-    /// The presentation as a file.
+    /// The presentation as a file. It also has what Google Slides and Canva need to show the same.
     pub fn write(&self) -> Result<Vec<u8>, String> {
         let mut deck = self.clone();
-        let versions = crate::canva::versions(self);
+        crate::plain::prepare(&mut deck);
+        let versions = crate::canva::versions(&mut deck);
         crate::google::prepare(&mut deck);
         crate::canva::add(&mut deck, versions);
         deck.package.write()

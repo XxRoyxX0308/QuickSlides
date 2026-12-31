@@ -3,7 +3,7 @@
 use crate::colors::Color;
 use crate::shapes::EMU;
 use crate::style::{Fill, Line, Look};
-use crate::words::{Anchor, Styles, Words};
+use crate::words::{Anchor, Direction, Maker, Styles, Words};
 use crate::xml::{self, Element};
 
 #[derive(Clone, Debug)]
@@ -11,6 +11,8 @@ pub struct Table {
     /// Widths in points.
     pub columns: Vec<f64>,
     pub rows: Vec<Row>,
+    /// Lies behind all cells.
+    pub fill: Fill,
 }
 
 #[derive(Clone, Debug)]
@@ -42,7 +44,19 @@ const MEDIUM: [(&str, &str); 7] = [
     ("{93296810-A885-4BE3-A3E7-6D5BEEA58F35}", "accent6"),
     ("{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}", "dk1"),
 ];
-const GRID: &str = "{5940675A-B579-460E-94D1-54222C63F5DA}";
+/// `Themed Style 1`, in six colors.
+const THEMED: [(&str, &str); 6] = [
+    ("{3C2FFA5D-87B4-456A-9821-1D502468CF0F}", "accent1"),
+    ("{284E427A-3D55-4303-BF80-6455036E1DE7}", "accent2"),
+    ("{69C7853C-536D-4A76-A0AE-DD22124D55A5}", "accent3"),
+    ("{775DCB02-9BB8-47FD-8907-85C794F793BA}", "accent4"),
+    ("{35758FB7-9AC5-4552-8A53-C91805E547FA}", "accent5"),
+    ("{08FB837D-C827-4EFA-A057-4D05807E0F7C}", "accent6"),
+];
+/// Black lines around all cells. A table without a style looks like this in PowerPoint.
+pub const GRID: &str = "{5940675A-B579-460E-94D1-54222C63F5DA}";
+/// The style without borders and fills.
+pub const NO_STYLE: &str = "{2D5ABB26-0587-4C30-8999-92F81FD0307C}";
 pub const USUAL_STYLE: &str = MEDIUM[0].0;
 
 /// PowerPoint knows its own styles by heart, so files from other programs can use them without
@@ -58,6 +72,22 @@ pub fn known_style(id: &str) -> Option<Element> {
         let lines: String = sides.map(|side| line(side, "tx1", 12_700)).concat();
         return Some(xml::build(&format!(
             r#"<a:tblStyle styleId="{id}" styleName="No Style, Table Grid"><a:wholeTbl><a:tcTxStyle><a:schemeClr val="tx1"/></a:tcTxStyle><a:tcStyle><a:tcBdr>{lines}</a:tcBdr><a:fill><a:noFill/></a:fill></a:tcStyle></a:wholeTbl></a:tblStyle>"#
+        )));
+    }
+    if let Some((_, accent)) = THEMED.iter().find(|(known, _)| *known == id) {
+        let line = |side: &str, index: u8, color: &str| {
+            format!(r#"<a:{side}><a:lnRef idx="{index}"><a:schemeClr val="{color}"/></a:lnRef></a:{side}>"#)
+        };
+        let lines: String = sides.map(|side| line(side, 1, accent)).concat();
+        let fill = |tint: &str| {
+            format!(r#"<a:fill><a:solidFill><a:schemeClr val="{accent}">{tint}</a:schemeClr></a:solidFill></a:fill>"#)
+        };
+        let band = fill(r#"<a:alpha val="40000"/>"#);
+        return Some(xml::build(&format!(
+            r#"<a:tblStyle styleId="{id}" styleName="Themed Style 1"><a:tblBg><a:fillRef idx="2"><a:schemeClr val="{accent}"/></a:fillRef></a:tblBg><a:wholeTbl><a:tcTxStyle><a:fontRef idx="minor"/><a:schemeClr val="dk1"/></a:tcTxStyle><a:tcStyle><a:tcBdr>{lines}</a:tcBdr><a:fill><a:noFill/></a:fill></a:tcStyle></a:wholeTbl><a:band1H><a:tcStyle><a:tcBdr/>{band}</a:tcStyle></a:band1H><a:band1V><a:tcStyle><a:tcBdr/>{band}</a:tcStyle></a:band1V><a:lastCol><a:tcTxStyle b="on"/></a:lastCol><a:firstCol><a:tcTxStyle b="on"/></a:firstCol><a:lastRow><a:tcTxStyle b="on"/><a:tcStyle><a:tcBdr>{}</a:tcBdr><a:fill><a:noFill/></a:fill></a:tcStyle></a:lastRow><a:firstRow><a:tcTxStyle b="on"><a:fontRef idx="minor"/><a:schemeClr val="lt1"/></a:tcTxStyle><a:tcStyle><a:tcBdr>{}</a:tcBdr>{}</a:tcStyle></a:firstRow></a:tblStyle>"#,
+            line("top", 2, accent),
+            line("bottom", 2, "lt1"),
+            fill(""),
         )));
     }
     let (_, accent) = MEDIUM.iter().find(|(known, _)| *known == id)?;
@@ -141,7 +171,7 @@ pub fn read<'a>(e: &'a Element, styles: &Styles<'a>, known: Option<&Element>) ->
     let look = &styles.look;
     let properties = e.child("a:tblPr");
     let id = properties.and_then(|p| p.child("a:tableStyleId")).map(Element::text);
-    let id = id.unwrap_or_default();
+    let id = id.unwrap_or_else(|| if styles.maker == Maker::PowerPoint { GRID.to_owned() } else { String::new() });
     let in_file = known.and_then(|k| k.all("a:tblStyle").find(|s| s.attr("styleId") == Some(id.trim())));
     let style = in_file.cloned().or_else(|| known_style(id.trim()));
     let has = |name: &str| properties.and_then(|p| p.flag(name)).unwrap_or(false);
@@ -188,7 +218,12 @@ pub fn read<'a>(e: &'a Element, styles: &Styles<'a>, known: Option<&Element>) ->
         let height = (tr.number("h").unwrap_or(0.0) / EMU).max(1.0);
         rows.push(Row { height, cells });
     }
-    Table { columns, rows }
+    let back = style.as_ref().and_then(|style| style.child("a:tblBg"));
+    let fill = back.and_then(|back| match back.child("a:fillRef") {
+        Some(reference) => Some(look.fill_of_ref(reference)),
+        None => look.fill_in(back.child("a:fill")?),
+    });
+    Table { columns, rows, fill: fill.unwrap_or_default() }
 }
 
 fn read_cell<'a>(
@@ -229,6 +264,7 @@ fn read_cell<'a>(
         inset("marR", 91_440.0),
         inset("marB", 45_720.0),
     ];
+    words.direction = Direction::named(own.and_then(|p| p.attr("vert")));
     words.anchor = match own.and_then(|p| p.attr("anchor")) {
         Some("ctr") => Anchor::Middle,
         Some("b") => Anchor::Bottom,

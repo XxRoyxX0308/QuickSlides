@@ -365,6 +365,23 @@ impl Package {
         }
     }
 
+    /// Changes a part, and forgets the references that it does not need any more.
+    pub fn trim(&mut self, name: &str, change: impl FnOnce(&mut Element)) {
+        let ids = |root: &Element| {
+            let mut ids = BTreeSet::new();
+            root.walk(&mut |e| {
+                let own = e.attrs.iter().filter(|(name, _)| name.starts_with("r:"));
+                ids.extend(own.map(|(_, id)| id.clone()));
+            });
+            ids
+        };
+        let Some(root) = self.xml_mut(name) else { return };
+        let before = ids(root);
+        change(root);
+        let after = ids(root);
+        before.difference(&after).for_each(|id| self.remove_rel(name, id));
+    }
+
     /// Removes everything that refers to a slide, such as links on other slides.
     pub fn forget_slide(&mut self, slide: &str) {
         let names: Vec<String> = self.parts.keys().cloned().collect();

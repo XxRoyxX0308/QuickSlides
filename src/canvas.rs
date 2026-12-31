@@ -55,6 +55,8 @@ pub struct Letters<'a> {
     pub color: Color,
     /// The font has no bold or slanted version, so it is made up.
     pub fake_bold: bool,
+    /// Only the outlines are drawn, this wide.
+    pub hollow: Option<f32>,
     pub slant: f32,
     pub glyphs: Vec<Glyph>,
     pub text: &'a str,
